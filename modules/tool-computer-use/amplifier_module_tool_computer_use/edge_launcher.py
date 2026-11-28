@@ -31,45 +31,25 @@ class EdgeApplication:
     """Hold the application instance returned by Launch Services for this launch."""
 
     def __init__(self, profile, url):
-        from AppKit import (
-            NSWorkspace,
-            NSWorkspaceLaunchConfigurationArguments,
-            NSWorkspaceLaunchNewInstance,
-            NSWorkspaceLaunchWithoutActivation,
-        )
+        from AppKit import NSBundle, NSWorkspace
 
-        workspace = NSWorkspace.sharedWorkspace()
-        executable = workspace.URLForApplicationWithBundleIdentifier_(
+        from .edge_keyboard import EdgeKeyboard
+
+        bundle = NSWorkspace.sharedWorkspace().URLForApplicationWithBundleIdentifier_(
             "com.microsoft.edgemac"
         )
-        existing = {app.processIdentifier() for app in workspace.runningApplications()}
-        if executable is None:
+        if bundle is None:
             raise FixtureUnavailable("Microsoft Edge is unavailable")
-        self.args = [
-            f"--user-data-dir={profile}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--force-renderer-accessibility",
-            url,
-            "data:text/html,<title>Edge%20media%20companion</title>",
-        ]
-        self.app, error = workspace.launchApplicationAtURL_options_configuration_error_(
-            executable,
-            NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchWithoutActivation,
-            {NSWorkspaceLaunchConfigurationArguments: self.args},
-            None,
-        )
-        if error or self.app is None:
-            raise FixtureUnavailable(f"Edge launch failed: {error}")
-        self.pid = self.app.processIdentifier()
-        if (
-            self.pid in existing
-            or self.app.bundleIdentifier() != "com.microsoft.edgemac"
-        ):
-            raise FixtureUnavailable("Edge did not return a dedicated instance")
+        executable = NSBundle.bundleWithURL_(bundle).executablePath()
+        self.keyboard = EdgeKeyboard(str(executable), profile, url)
+        self.pid = self.keyboard.pid
+        self.args = self.keyboard.args
 
     def poll(self):
-        return 0 if self.app.isTerminated() else None
+        return self.keyboard.poll()
+
+    def terminate(self):
+        self.keyboard.close()
 
 
 class EdgeLauncher:
@@ -173,7 +153,7 @@ class EdgeLauncher:
                     "Edge profile ownership unconfirmed; retaining %s", self.profile
                 )
                 return
-            self.process.app.terminate()
+            self.process.terminate()
             deadline = time.monotonic() + 3
             while self.process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.05)

@@ -56,6 +56,7 @@ PAYLOAD_MODULES = (
     "episode.py",
     "edge_media.py",
     "edge_launcher.py",
+    "edge_keyboard.py",
     "macos_accessibility.py",
     "agent_scratch_lease.py",
     "remote_agent.py",

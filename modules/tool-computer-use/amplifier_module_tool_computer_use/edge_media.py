@@ -269,6 +269,12 @@ class MacEdgeFixture:
             if self._attr(element, "AXWindow") != self._window:
                 raise FixtureUnavailable("fixture tab left its original window")
             return self._recipient(element, "AXPress")
+        if control in KEYBOARD_CONTROLS:
+            keyboard = getattr(self._process, "keyboard", None)
+            if keyboard is None or not self.foreground():
+                raise FixtureUnavailable("The test window has no keyboard connection")
+            keyboard.prepare(control)
+            return keyboard, control
         spec = self._controls.get(control)
         if spec is None:
             raise FixtureUnavailable("no window-addressed action for this control")
@@ -299,8 +305,16 @@ class MacEdgeFixture:
         # No focus restoration, coordinates, keyboard emulation or PID-based
         # input. AXPress addresses this element even when OS focus changes.
         element, action = recipient
+        if action in KEYBOARD_CONTROLS:
+            if element is not self._process.keyboard:
+                raise FixtureUnavailable("The keyboard connection changed")
+            element.press(action)
+            return
         if self._ax.AXUIElementPerformAction(element, action) != 0:
             raise UncertainDelivery("Edge did not acknowledge the media control")
 
 
-MEDIA_CONTROLS = frozenset((*MacEdgeFixture._controls, "background_tab", "restore_tab"))
+KEYBOARD_CONTROLS = frozenset({"zoom_in", "zoom_reset", "playback_key"})
+MEDIA_CONTROLS = frozenset(
+    (*MacEdgeFixture._controls, *KEYBOARD_CONTROLS, "background_tab", "restore_tab")
+)
