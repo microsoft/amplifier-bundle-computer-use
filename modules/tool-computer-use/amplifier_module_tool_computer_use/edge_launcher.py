@@ -83,6 +83,7 @@ class EdgeLauncher:
         self.window = None
         self.fixture = None
         self.owned_browser = False
+        self.startup_deadline = None
 
     def __call__(self):
         from . import macos_accessibility as ax
@@ -92,7 +93,15 @@ class EdgeLauncher:
         if not math.isfinite(idle) or idle < 0:
             raise FixtureUnavailable("Mac input activity is unavailable")
         if idle < 5000:
+            self.startup_deadline = None
             return None
+        if self.fixture is None:
+            if self.startup_deadline is None:
+                self.startup_deadline = time.monotonic() + 60
+            elif time.monotonic() >= self.startup_deadline:
+                raise FixtureUnavailable(
+                    "Edge did not open the test document within one idle minute"
+                )
         if self.process is None:
             if self.profile is not None:
                 raise FixtureUnavailable("the previous Edge launch was interrupted")

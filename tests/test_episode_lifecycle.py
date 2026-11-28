@@ -1385,3 +1385,31 @@ async def test_remote_media_host_rechecks_stop_after_zero_input_reply(monkeypatc
         tool.end_episode()
         agent._ledger.stop()
         tool._ledger.stop()
+
+
+@run_async
+async def test_remote_media_remains_pending_during_long_activity(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    tool, agent, target = remote_rig()
+    target.name = tool._backend.presence_platform = "macos"
+    tool._coexistence_guard = Mock()
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(cu, "time", SimpleNamespace(monotonic=clock, time=time.time))
+    attempts = []
+
+    def dispatch(identity, control):
+        attempts.append((dict(identity), control))
+        clock.return_value = 120
+        return len(attempts) == 2
+
+    monkeypatch.setattr(tool._backend, "edge_media_step", dispatch)
+    try:
+        identity = tool.begin_episode()["identity"]
+        await tool.remote_edge_media_step("mute")
+        assert attempts == [(identity, "mute")] * 2
+    finally:
+        tool.end_episode()
+        agent._ledger.stop()
+        tool._ledger.stop()

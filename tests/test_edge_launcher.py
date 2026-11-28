@@ -76,3 +76,27 @@ def test_target_launch_yields_and_pins_first_window(tmp_path, monkeypatch):
     launcher.close()
     app.app.terminate.assert_not_called()
     assert Path(launcher.profile).is_dir()
+
+
+def test_activity_does_not_consume_the_window_startup_timeout(monkeypatch):
+    import amplifier_module_tool_computer_use as package
+
+    monkeypatch.setattr(package, "macos_accessibility", Mock(), raising=False)
+    clock = Mock(return_value=1)
+    monkeypatch.setattr(edge_launcher, "time", SimpleNamespace(monotonic=clock))
+    backend = Mock()
+    backend.presence_idle_ms.return_value = 6000
+    launcher = edge_launcher.EdgeLauncher("http://localhost/test", backend)
+    launcher.process = Mock()
+    launcher.process.poll.return_value = None
+    monkeypatch.setattr(launcher, "owns_profile", lambda: False)
+    assert launcher() is None
+    clock.return_value = 12
+    backend.presence_idle_ms.return_value = 10
+    assert launcher() is None
+    clock.return_value = 180
+    backend.presence_idle_ms.return_value = 6000
+    assert launcher() is None
+    clock.return_value = 241
+    with pytest.raises(FixtureUnavailable, match="one idle minute"):
+        launcher()

@@ -2243,13 +2243,14 @@ class ComputerTool:
                 guard.pause.check()
                 return binding.backend.edge_media_step(identity, control)
 
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
+        # The host owns the episode deadline. A user can work for longer than
+        # a minute while that same episode remains live. Each poll still goes
+        # through disclosure, Stop, and target-side episode admission.
+        while True:
             if await asyncio.to_thread(dispatch):
                 return
             # The target acknowledged zero input. Check both ends again.
             await asyncio.sleep(0.1)
-        raise TimeoutError("the Edge test window did not become ready")
 
     def episode_status(self) -> dict:
         if self._episode is None:

@@ -65,7 +65,7 @@ On the sponsoring computer, await `ComputerTool.remote_edge_media_step("mute")`
 in the active Mac episode. The caller checks the current write policy and the
 target verifies the same episode and original fixture at each attempt. It
 waits again only on a correlated reply that explicitly reports zero input.
-A lost reply ends the step. An ordinary SSH worker with no fixture launcher
+While the sponsor keeps this episode alive, the user can keep using the Mac for more than a minute. Stop cancels the pending step. A lost reply ends the step. An ordinary SSH worker with no fixture launcher
 cannot adopt an existing browser window.
 
 For the installed SSH runner, set `edge_media_url` to the loopback URL served by the Mac test harness. The runner opens a separate Edge profile without requesting activation when the first admitted step finds the Mac idle. The target pins the window and document. Discovery and read-only connections start no browser.
