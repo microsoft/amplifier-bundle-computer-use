@@ -1,9 +1,9 @@
 """Opt-in local OCR observations for bounded selectors; execution stays in computer.
 
-OCR clicks, typing into current focus, bounded key presses and scrolling are exposed.
-OCR regions are not accessibility controls. Before input starts, the pixel
-fingerprint conservatively rejects screen changes. Typing's own changes are
-allowed after that check; authority and coexistence guards remain per-keystroke.
+OCR single and double clicks, focused typing, bounded key presses and scrolling are exposed.
+OCR and focused input depend on the observed pixels. The standalone Windows
+Start key targets the shell and can use a native input-context observation.
+Typing's own changes are allowed after input starts.
 """
 
 from __future__ import annotations
@@ -11,18 +11,25 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
-import csv
 import hashlib
 import io
-import json
-import subprocess
+import secrets
 import time
 from contextvars import ContextVar
 
 from amplifier_core import ToolResult
 from PIL import Image
 
+from .desktop_ocr import foreground_regions, read_regions, same_region, window_view
+from .target_clock import frame_clock
+from .windows import capture_foreground_window
+
 CURRENT_PROOF = ContextVar("computer_observed_proof", default=None)
+LOCAL_OCR_SOURCES = {
+    "linux-x11": "local-x11-ocr",
+    "windows-wsl2": "local-windows-wsl2-ocr",
+}
+REGION_CLICK_ACTIONS = {"CLICK": "left_click", "DOUBLE_CLICK": "double_click"}
 
 
 class StaleObservation(RuntimeError):
@@ -84,14 +91,16 @@ class ObservedControl:
         self.lock = asyncio.Lock()
 
     def capture(self, binding):
-        if binding.is_remote or binding.backend.name != "linux-x11":
+        if binding.is_remote or binding.backend.name not in LOCAL_OCR_SOURCES:
             raise RuntimeError(
-                "Observed computer spike currently requires a local Linux X11 target"
+                "Observed control requires a local Linux X11 or Windows WSL2 desktop"
             )
         if self.computer._binding is not binding:
             raise StaleObservation("Target changed")
         with self.computer._episode_admission("screenshot", binding):
             _, encoded = self.computer._run("screenshot", {}, binding=binding)
+        if self.computer._binding is not binding:
+            raise StaleObservation("Target changed during capture")
         raw = base64.b64decode(encoded)
         with Image.open(io.BytesIO(raw)) as img:
             fingerprint = hashlib.sha256(img.convert("RGB").tobytes()).hexdigest()
@@ -107,55 +116,35 @@ class ObservedControl:
         return raw, fingerprint, width, height
 
     def observe(self, binding):
-        raw, digest, width, height = self.capture(binding)
-        # Automatic segmentation retains colored button labels that sparse-text
-        # segmentation can discard as graphics. Targets remain observed regions.
-        output = subprocess.run(
-            ["tesseract", "stdin", "stdout", "--psm", "3", "tsv"],
-            input=raw,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=True,
-        ).stdout.decode()
-        groups = {}
-        for row in csv.DictReader(io.StringIO(output), delimiter="\t"):
-            if (
-                row.get("level") != "5"
-                or not row.get("text", "").strip()
-                or float(row["conf"]) < 60
-            ):
-                continue
-            group = tuple(row[k] for k in ("block_num", "par_num", "line_num"))
-            groups.setdefault(group, []).append(row)
+        with frame_clock() as samples, capture_foreground_window() as frames:
+            raw, digest, width, height = self.capture(binding)
+        desktop = read_regions(raw, (width, height), (0, 0, width, height))
+        view = window_view(frames, binding.display)
+        local = (
+            foreground_regions(view)[:121]
+            if view and view.rect != (0, 0, width, height)
+            else []
+        )
+        other = [
+            region
+            for region in desktop
+            if not any(same_region(region, word) for word in local)
+        ]
+        # Keep desktop navigation available when a foreground window is dense.
+        regions = local[: 120 - min(60, len(other))] + other
         elements, candidates = [], []
-        for rows in list(groups.values())[:120]:
-            left, top = (
-                min(int(r["left"]) for r in rows),
-                min(int(r["top"]) for r in rows),
-            )
-            right = max(int(r["left"]) + int(r["width"]) for r in rows)
-            bottom = max(int(r["top"]) + int(r["height"]) for r in rows)
-            if not (0 <= left < right <= width and 0 <= top < bottom <= height):
-                continue
-            name = " ".join(r["text"] for r in rows)[:240]
+        for region in regions[:120]:
             identity = "ocr-" + str(len(elements))
-            elements.append(
-                {
-                    "id": identity,
-                    "name": name,
-                    "rect": [left, top, right - left, bottom - top],
-                    "source": "ocr-region",
-                }
-            )
-            candidates.append(
-                {
-                    "id": identity + ":click",
-                    "operation": "CLICK",
-                    "name": name,
-                    "target": identity,
-                }
-            )
+            elements.append({"id": identity, **region})
+            for operation in REGION_CLICK_ACTIONS:
+                candidates.append(
+                    {
+                        "id": identity + ":" + operation.lower(),
+                        "operation": operation,
+                        "name": region["name"],
+                        "target": identity,
+                    }
+                )
         candidates.append(
             {
                 "id": "focused:type",
@@ -176,6 +165,17 @@ class ObservedControl:
                 "Up",
             )
         )
+        if binding.backend.name == "windows-wsl2" and (
+            not samples or samples[0] is not None
+        ):
+            candidates.append(
+                {
+                    "id": "key:win",
+                    "operation": "KEY",
+                    "name": "Open or close the Windows Start menu",
+                    "key": "win",
+                }
+            )
         candidates.extend(
             {
                 "id": "scroll:" + direction,
@@ -193,23 +193,32 @@ class ObservedControl:
             "elements": elements,
             "width": width,
             "height": height,
-            "source": "local-x11-ocr",
+            "source": LOCAL_OCR_SOURCES[binding.backend.name],
             "pixel_sha256": digest,
         }
-        revision = hashlib.sha256(
-            json.dumps(state, sort_keys=True).encode()
-        ).hexdigest()
+        if view:
+            left, top, right, bottom = view.rect
+            state["foreground"] = {
+                "title": view.title,
+                "rect": [left, top, right - left, bottom - top],
+                "text": "\n".join(row["name"] for row in local[:120]),
+            }
+        # Equal pixels can belong to a different foreground or input session.
+        # Reobserving must never renew or replace an earlier selection's proof.
+        revision = secrets.token_hex(16)
         observed = {
             "revision": revision,
             "state": state,
             "candidates": candidates,
-            "truncated": len(groups) > 120,
+            "truncated": len(local) + len(other) > 120,
             "created_at": time.monotonic(),
         }
         self.observations[revision] = {
             "observation": observed,
             "binding": binding,
             "digest": digest,
+            "launcher_clock": samples[0] if len(samples) == 1 else None,
+            "window_identity": view.identity if view else None,
         }
         while len(self.observations) > 16:
             self.observations.pop(next(iter(self.observations)))
@@ -231,10 +240,42 @@ class ObservedControl:
             and time.monotonic() - saved["observation"]["created_at"] > 15
         ):
             raise StaleObservation("Observation expired")
-        if self.capture(binding)[1] != saved["digest"]:
-            raise StaleObservation("Screen changed since selection")
-        # Subsequent checks surround an exact-action approval wait. Always
-        # recapture and compare pixels; do not expire solely while a human reads.
+        if proof.get("wait_only"):
+            # The canonical wait sends no input and has no pixel target.
+            return
+        clock = proof.get("launcher_clock")
+        if proof.get("foreground_click"):
+            # A native-resolution OCR target also needs the original native pixels
+            # and foreground HWND. Matching a downsampled desktop alone is insufficient.
+            with frame_clock() as samples, capture_foreground_window() as frames:
+                _, digest, _, _ = self.capture(binding)
+            view = window_view(frames, binding.display)
+            original_clock = saved["launcher_clock"]
+            if (
+                digest != saved["digest"]
+                or view is None
+                or view.identity != saved["window_identity"]
+                or original_clock is None
+                or len(samples) != 1
+                or samples[0] is None
+                or not original_clock.same_input_context(samples[0])
+            ):
+                raise StaleObservation(
+                    "Observed foreground window changed since selection"
+                )
+        elif clock is None:
+            if self.capture(binding)[1] != saved["digest"]:
+                raise StaleObservation("Screen changed since selection")
+        else:
+            with frame_clock() as samples:
+                self.capture(binding)
+            if (
+                len(samples) != 1
+                or samples[0] is None
+                or not clock.same_input_context(samples[0])
+            ):
+                raise StaleObservation("Windows input context changed since selection")
+        # The canonical executor repeats this check after approval and presence waits.
         proof["validated"] = True
 
     async def execute(self, arguments):
@@ -267,22 +308,23 @@ class ObservedControl:
                 )
                 if candidate is None:
                     raise StaleObservation("Candidate was not observed")
-                if candidate["operation"] == "WAIT":
+                operation = candidate["operation"]
+                if operation == "WAIT":
                     canonical = {"action": "wait", "duration": 0.2}
-                elif candidate["operation"] == "TYPE_TEXT":
+                elif operation == "TYPE_TEXT":
                     text = arguments.get("text")
                     if not isinstance(text, str) or len(text) > 10000:
                         raise ValueError("Invalid text")
                     canonical = {"action": "type", "text": text}
-                elif candidate["operation"] == "KEY":
+                elif operation == "KEY":
                     canonical = {"action": "key", "text": candidate["key"]}
-                elif candidate["operation"] == "SCROLL":
+                elif operation == "SCROLL":
                     canonical = {
                         "action": "scroll",
                         "scroll_direction": candidate["direction"],
                         "scroll_amount": 3,
                     }
-                elif candidate["operation"] == "CLICK":
+                elif operation in REGION_CLICK_ACTIONS:
                     target = next(
                         e
                         for e in saved["observation"]["state"]["elements"]
@@ -290,7 +332,7 @@ class ObservedControl:
                     )
                     x, y, w, h = target["rect"]
                     canonical = {
-                        "action": "left_click",
+                        "action": REGION_CLICK_ACTIONS[operation],
                         "coordinate": [round(x + w / 2), round(y + h / 2)],
                     }
                 else:
@@ -298,12 +340,23 @@ class ObservedControl:
                         "DONE/BLOCKED are controller outcomes, not desktop actions"
                     )
                 proof = {"owner": self, "saved": saved, "active": True}
+                if operation == "WAIT":
+                    proof["wait_only"] = True
+                elif operation in REGION_CLICK_ACTIONS:
+                    proof["foreground_click"] = target.get("source") == "foreground-ocr"
+                if (
+                    binding.backend.name == "windows-wsl2"
+                    and candidate["id"] == "key:win"
+                ):
+                    proof["launcher_clock"] = saved.get("launcher_clock")
                 await asyncio.to_thread(self.validate, proof, binding)
                 token = CURRENT_PROOF.set(proof)
                 try:
                     # Canonical validation, exact-action approval, announcement,
                     # read-only checks, presence/halt, target pin and ledger all run.
                     result = await self.computer.execute(canonical)
+                    if operation == "WAIT" and result.success:
+                        self.validate_authority(proof, binding)
                 finally:
                     proof["active"] = False
                     CURRENT_PROOF.reset(token)
@@ -327,10 +380,14 @@ class ObservedControl:
                 )
             except asyncio.CancelledError:
                 raise
-            except StaleObservation:
+            except StaleObservation as exc:
                 return ToolResult(
                     success=True,
-                    output={"status": "stale", "reason": "observation_changed"},
+                    output={
+                        "status": "stale",
+                        "reason": "observation_changed",
+                        "detail": str(exc),
+                    },
                 )
             except Exception as exc:
                 return ToolResult(

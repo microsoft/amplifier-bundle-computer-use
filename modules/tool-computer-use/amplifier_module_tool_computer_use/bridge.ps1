@@ -114,6 +114,8 @@ public static class CU {
     public static Observation Latest;
     public static Emission Injection;
     public static bool EmissionAttempted;
+    public static Observation Launcher;
+    public static bool LauncherChanged;
     static string expectedEpoch;
     static ulong baselineNow, baselineLast;
     static ulong? injectBefore;
@@ -187,6 +189,15 @@ public static class CU {
         EmissionAttempted = false;
         Stamp(inputs);
         Check();
+        if (Launcher != null) {
+            Observation atKey = Guarded ? Latest : Observe();
+            if (atKey.epoch != Launcher.epoch || atKey.foreground != Launcher.foreground ||
+                atKey.foreground == "0" || atKey.now_ms < Launcher.now_ms ||
+                atKey.last_input_ms != Launcher.last_input_ms) {
+                LauncherChanged = true;
+                throw new InvalidOperationException("Observed Windows launcher context changed before input");
+            }
+        }
         // No sleep, PowerShell startup or transport between this check and
         // SendInput. This narrows the race; it is NOT an atomic check+syscall.
         ulong before = GetTickCount64();
@@ -365,6 +376,20 @@ function Invoke-Click([string]$button, [int]$times) {
   }
 }
 
+function Get-FrameWindow($sample) {
+  if ($null -eq $sample -or $sample.foreground -eq '0') { return }
+  $handle = [IntPtr]([long]$sample.foreground)
+  if ([CU]::GetForegroundWindow() -ne $handle -or
+      -not [CU]::IsWindowVisible($handle) -or [CU]::IsIconic($handle)) { return }
+  $bounds = New-Object CU+RECT
+  if (-not [CU]::GetWindowRect($handle, [ref]$bounds)) { return }
+  $title = New-Object System.Text.StringBuilder 257
+  [void][CU]::GetWindowText($handle, $title, $title.Capacity)
+  if ([CU]::GetForegroundWindow() -ne $handle) { return }
+  return @{ handle = $sample.foreground; title = $title.ToString()
+            rect = @($bounds.L, $bounds.T, $bounds.R, $bounds.B) }
+}
+
 function Save-Screenshot([int]$x, [int]$y, [int]$w, [int]$h) {
   $dir = Join-Path $env:TEMP 'amplifier-computer-use'
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -539,6 +564,11 @@ try {
     }
   }
 
+  # Sample on both sides of CopyFromScreen within the same PowerShell call.
+  $sampleFrame = $req.observe_input_context -eq $true -and $action -in @('screenshot', 'zoom')
+  if ($sampleFrame) { try { $out.input_before = [CU]::Observe() } catch {} }
+  $sampleWindow = $sampleFrame -and $req.observe_foreground -eq $true
+  if ($sampleWindow) { try { $out.window_before = Get-FrameWindow $out.input_before } catch {} }
   switch ($action) {
     'screenshot' {
       $out.path = Save-Screenshot $vs.X $vs.Y $vs.Width $vs.Height
@@ -614,6 +644,15 @@ try {
     'key' {
       $t = if ($req.text) { $req.text } else { $req.key }
       if (-not $t) { throw "key requires 'text'" }
+      if ($null -ne $req.observed_launcher) {
+        if ($t -cne 'win') { throw "Launcher context requires the standalone Windows key" }
+        $expected = New-Object CU+Observation
+        $expected.epoch = $req.observed_launcher.epoch
+        $expected.foreground = $req.observed_launcher.foreground
+        $expected.now_ms = $req.observed_launcher.now_ms
+        $expected.last_input_ms = $req.observed_launcher.last_input_ms
+        [CU]::Launcher = $expected
+      }
       foreach ($combo in ("$t" -split '\s+' | Where-Object { $_ })) { Send-KeyCombo $combo; Start-Sleep -Milliseconds 30 }
       $out.keys = "$t"
     }
@@ -708,9 +747,15 @@ try {
     }
     default { throw "unknown action '$($req.action)'" }
   }
+  if ($sampleFrame) { try { $out.input_after = [CU]::Observe() } catch {} }
+  if ($sampleWindow) { try { $out.window_after = Get-FrameWindow $out.input_after } catch {} }
 }
 catch {
   $out = @{ ok = $false; error = "$($_.Exception.Message)" }
+  # The ordinary presence check succeeded and SendInput was never reached.
+  if ($action -eq 'key' -and [CU]::LauncherChanged -and -not [CU]::EmissionAttempted) {
+    $out.observed_launcher_stale = $true
+  }
 }
 
 if ($null -ne $req.target_clock_condition) {

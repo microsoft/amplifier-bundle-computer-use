@@ -1,14 +1,33 @@
 # Optional observed control
 
-Defaults are unchanged. Explicit `tool-computer-use.config.observed_control: true`
-exposes `computer.observe` and `computer.act`. This experiment requires local Linux
-X11, Tesseract and the existing capture/input dependencies. OCR regions are not
-semantic buttons or accessibility controls. Candidates include OCR-region clicks,
+Setting `tool-computer-use.config.observed_control: true` exposes
+`computer.observe` and `computer.act` on a local Linux X11 desktop or the
+Windows desktop attached to the local WSL2 backend. Install Tesseract in the
+environment running the tool. For WSL2 this is the Linux distribution. The
+observer reads the same monitor and scaled screenshot as the ordinary computer
+tool. OCR supplies labeled regions in that image. Candidates include single and double clicks on a region,
 typing into the currently focused field, bounded key presses (`Tab`, `Return`,
 `Escape`, `ctrl+a`, `ctrl+s`, `BackSpace`, `Down`, `Up`), scrolling up/down, wait,
-and controller-only DONE/BLOCKED. Typing does not establish or identify focus:
-first focus the intended field. All input uses the existing canonical actions;
-selectors cannot supply arbitrary click coordinates.
+and controller-only DONE/BLOCKED. On Windows the `win` key candidate opens or
+closes Start. Focus the intended field before typing. The existing computer
+executor translates each selected region to screen coordinates and checks each
+action before dispatch.
+
+Each double click is one canonical desktop action on the observed region. A wait
+keeps the revision age and target checks, and lets the desktop repaint while the
+controller waits for its next observation.
+
+On Windows, a stable foreground window also supplies its title and its visible
+rectangle on the selected monitor. The observer reads that portion of the same
+screen capture at native resolution before the full desktop is scaled down.
+Compact windows keep their original pixels. Larger crops are downsampled to a
+maximum edge of 1280 pixels. The observer also looks for sparse text. It adds a
+missing label or corrects a conflicting one when the sparse reading matches an
+independent reading of the same word cropped from those pixels. A popup
+covering the window appears in the crop. [Tesseract segmentation and borders](https://tesseract-ocr.github.io/tessdoc/ImproveQuality.html)
+Window titles are context, and text
+verification uses pixels. Selecting a foreground OCR region requires the same
+window, input context, native crop and desktop image at action validation.
 
 Act resolves an owned observation/candidate into the canonical computer action.
 Existing exact-action approval, read-only policy, announcement, presence/halt,
