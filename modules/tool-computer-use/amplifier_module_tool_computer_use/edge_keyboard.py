@@ -95,6 +95,7 @@ class EdgeKeyboard:
             self.target = self._call(
                 "Target.createTarget",
                 {"url": url, "newWindow": True, "background": True},
+                timeout=30,  # The first reply includes cold browser startup.
             )["targetId"]
             self.window = self._window()
             self.session = self._attach(self.target)
@@ -129,7 +130,7 @@ class EdgeKeyboard:
             while self.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.05)
 
-    def _call(self, method, params=None, session=None):
+    def _call(self, method, params=None, session=None, *, timeout=5):
         self.sequence += 1
         req = {"id": self.sequence, "method": method, "params": params or {}}
         if session:
@@ -137,7 +138,7 @@ class EdgeKeyboard:
         message = json.dumps(req).encode() + b"\x00"
         if os.write(self.writer, message) != len(message):
             raise FixtureUnavailable("Edge pipe closed during a request")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + timeout
         while True:
             i = self.buffer.find(0)
             if i >= 0:
