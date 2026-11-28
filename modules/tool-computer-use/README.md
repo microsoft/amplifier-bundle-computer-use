@@ -110,7 +110,9 @@ inputs to the composer handler.
 Install the `codex-edge` extra to expose the fixed window through a Codex stdio
 MCP server. Configure `amplifier-codex-edge --thread THREAD --target SSH_URI
 --url LOOPBACK_FIXTURE_URL --state-dir PRIVATE_RUN_DIRECTORY` in the host. The
-run directory is unique to the test. Discovery opens no device. The first
+run directory is unique to the test. The Linux stdio entry checks that the
+installed Codex desktop service holds both ends opposite the tool. Independently
+launched clients cannot start an episode by supplying the same thread ID. Discovery opens no device. The first
 media command binds the original session and uses the host-supplied thread ID
 and interactive form. Stop, loss of the connection, or a prior launch prevents
 that run directory from opening a second window.

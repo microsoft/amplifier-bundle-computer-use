@@ -45,11 +45,20 @@ def test_only_a_live_user_reply_in_the_paired_chat_resolves_the_prompt():
     assert not stopped.requested(8, form)
 
 
-def test_stdio_pair_rejects_other_threads_and_stop_survives_reconnect(tmp_path):
+def test_stdio_pair_rejects_other_threads_and_stop_survives_reconnect(
+    tmp_path, monkeypatch
+):
     from types import SimpleNamespace
 
     from amplifier_module_tool_computer_use.codex_edge_server import EdgeChat
 
+    def detached():
+        raise PermissionError("unpaired transport")
+
+    monkeypatch.setattr(
+        "amplifier_module_tool_computer_use.codex_edge_server.require_desktop_transport",
+        detached,
+    )
     tmp_path.chmod(0o700)
 
     def chat():
@@ -64,6 +73,9 @@ def test_stdio_pair_rejects_other_threads_and_stop_survives_reconnect(tmp_path):
             await pair.step(ctx, "mute")
         assert not list(tmp_path.iterdir())
         meta.threadId = "one"
+        with pytest.raises(PermissionError, match="unpaired transport"):
+            await pair.step(ctx, "mute")
+        assert not list(tmp_path.iterdir())
         with pytest.raises(ValueError):
             await pair.step(ctx, "unknown")
         req.session = object()

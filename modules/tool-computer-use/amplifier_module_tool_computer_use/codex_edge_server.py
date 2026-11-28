@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import socket
+import stat
+import struct
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,6 +16,49 @@ from . import EpisodeController, _select_and_build
 from .codex_edge import ask_to_resume
 from .edge_launcher import fixture_url
 from .edge_media import MEDIA_CONTROLS
+
+
+def require_desktop_transport():
+    """Require the installed Linux Codex daemon to hold both stdio pipes.
+
+    A thread ID supplied by an independent stdio client is insufficient to
+    sponsor a device. The regular embedding API accepts its host's own pairing.
+    """
+    if sys.platform != "linux":
+        raise PermissionError("Use the paired host integration on this platform.")
+    import pwd
+
+    owner = os.getuid()
+    home = Path(pwd.getpwuid(owner).pw_dir)
+    address = home / ".codex/app-server-control/app-server-control.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(1)
+        peer.connect(str(address))
+        creds = peer.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
+    pid, uid, _ = struct.unpack("3i", creds)
+    if uid != owner or pid <= 1:
+        raise PermissionError("The paired Codex host is unavailable.")
+    pipes = set()
+    for fd in (0, 1):
+        info = os.fstat(fd)
+        if not stat.S_ISFIFO(info.st_mode):
+            raise PermissionError("A private Codex stdio connection is required.")
+        pipes.add((info.st_dev, info.st_ino))
+    if len(pipes) != 2:
+        raise PermissionError("Expected distinct Codex input and output pipes.")
+    for fd_path in (Path("/proc") / str(pid) / "fd").iterdir():
+        try:
+            info = fd_path.stat()
+        except FileNotFoundError:
+            continue
+        pipes.discard((info.st_dev, info.st_ino))
+        if not pipes:
+            return
+    raise PermissionError(
+        "Only the paired Codex desktop connection can start this test."
+    )
 
 
 class EdgeChat:
@@ -54,6 +102,7 @@ class EdgeChat:
         async with self.lock:
             self.check()
             if self.controller is None:
+                require_desktop_transport()
                 # Prevent another process, a reconnect or a crash recovery from
                 # adopting this particular test run or launching another window.
                 (self.state_dir / "started").touch(mode=0o600, exist_ok=False)
@@ -164,6 +213,7 @@ def main():
     async def stop_edge_test() -> dict:
         """End this Edge test, including its pending idle retry."""
         chat.request(server.get_context())
+        require_desktop_transport()
         await chat.stop()
         return {"stopped": True}
 
