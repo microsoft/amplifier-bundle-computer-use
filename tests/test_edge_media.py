@@ -192,6 +192,19 @@ class BoundControlTests(unittest.TestCase):
         ]
         self.assertEqual(recipients, [("companion", "AXPress"), ("main", "AXPress")])
 
+    def test_user_tab_in_fixture_window_yields_until_the_fixture_returns(self):
+        group = self.nodes["group"]
+        group["AXTabs"].append("user")
+        self.nodes["user"] = {"AXWindow": "owned", "AXValue": 1}
+        group["AXValue"] = "user"
+        self.assertFalse(self.fixture.foreground())
+        del group["AXValue"]
+        # Two conflicting AX selection flags also mean the target is uncertain.
+        self.assertFalse(self.fixture.foreground())
+        self.nodes["user"]["AXValue"] = 0
+        self.assertTrue(self.fixture.foreground())
+        self.fixture._ax.AXUIElementPerformAction.assert_not_called()
+
     def test_closing_original_tab_while_away_ends_run(self):
         self.nodes["group"].update(
             AXValue="companion", AXTabs=["replacement", "companion"]

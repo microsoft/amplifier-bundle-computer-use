@@ -239,10 +239,15 @@ class MacEdgeFixture:
                 or companion not in members
             ):
                 raise FixtureUnavailable("one of the original fixture tabs is gone")
-            companion_selected = (
-                self._attr(group, "AXValue") == companion
-                or self._attr(companion, "AXValue") == 1
-            )
+            selected = self._attr(group, "AXValue")
+            if selected not in members:
+                marked = [tab for tab in members if self._attr(tab, "AXValue") == 1]
+                if len(marked) != 1:
+                    return False
+                selected = marked[0]
+            if selected not in (original, companion):
+                return False
+            companion_selected = selected == companion
         if not companion_selected and (
             self._document_url(self._document) != self._url
             or self._attr(self._document, "AXWindow") != self._window
