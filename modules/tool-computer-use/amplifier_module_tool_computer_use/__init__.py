@@ -4160,7 +4160,7 @@ class DesktopTool:
             "required": ["action"],
         }
 
-        if self._computer._has_edge_fixture():
+        if self._computer is not None and self._computer._has_edge_fixture():
             from .edge_media import MEDIA_CONTROLS
 
             properties = schema["properties"]
