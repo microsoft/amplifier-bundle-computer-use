@@ -495,6 +495,9 @@ def remote_rig():
         user_host = "inert"
         port = None
 
+        def close(self):
+            pass
+
         def send(self, line):
             req = json.loads(line)
             return agent._dispatch(Request(**req)).encode()
@@ -1411,5 +1414,102 @@ async def test_remote_media_remains_pending_during_long_activity(monkeypatch):
         assert attempts == [(identity, "mute")] * 2
     finally:
         tool.end_episode()
+        agent._ledger.stop()
+        tool._ledger.stop()
+
+
+@run_async
+@pytest.mark.parametrize(
+    "outcome",
+    ["allow", "deny", "stop_during_approval", "stop_after_wait", "new_activity"],
+)
+async def test_desktop_chat_edge_resume(monkeypatch, outcome):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from amplifier_module_tool_computer_use.halt_state import (
+        PERSISTED_STOP_BASIS,
+        PersistedHalt,
+    )
+
+    tool, agent, target = remote_rig()
+    desktop = cu.DesktopTool(tool)
+    target.name = tool._backend.presence_platform = "macos"
+
+    def schema():
+        return desktop.input_schema["properties"]
+
+    assert "edge_media_step" not in schema()["action"]["enum"]
+    tool._backend.handshake["capabilities"] = ["edge_media_fixture"]
+    assert "edge_media_step" in schema()["action"]["enum"]
+    assert "mute" in schema()["control"]["enum"]
+    key = cu._halt_key(tool._backend)
+    record = PersistedHalt(
+        key,
+        100,
+        "halted: a human at this machine produced input 1ms ago",
+        1,
+        500,
+        10,
+        True,
+    )
+    records = {key: record}
+    monkeypatch.setattr(cu, "load_halt", records.get)
+    guard = Mock()
+
+    def check():
+        raise cu.HaltedError(records[key].to_snapshot())
+
+    guard.check_sponsored_halt.side_effect = check
+    tool._coexistence_guard = guard
+    decisions, attempts = [], []
+
+    async def decide(prompt, options, timeout, default):
+        assert options == ["Allow", "Deny"] and default == "deny" and timeout > 0
+        assert tool._backend.user_host in prompt
+        decisions.append(tool._backend.user_host)
+        if outcome == "stop_during_approval":
+            records[key] = replace(record, basis=PERSISTED_STOP_BASIS)
+        return "Deny" if outcome == "deny" else "Allow"
+
+    coordinator = MockCoordinator()
+    coordinator.register_capability("approval.interactive", True)
+    coordinator.approval_system = Mock(interactive=True, request_approval=decide)
+    monkeypatch.setattr(cu, "_select_and_build", lambda cfg: tool)
+    mounted = await cu.mount(coordinator)
+    desktop = coordinator.get("tools", "desktop")
+
+    def deliver(identity, control):
+        attempts.append(control)
+        if outcome == "stop_after_wait":
+            records[key] = replace(record, basis=PERSISTED_STOP_BASIS)
+            return False
+        if outcome == "new_activity":
+            records[key] = replace(record, detected_at=101)
+            return False
+        return True
+
+    monkeypatch.setattr(tool._backend, "edge_media_step", deliver)
+    try:
+        tool.begin_episode()
+        call = {"action": "edge_media_step", "control": "mute"}
+        for extra in ({"approved": True}, {"window": "other"}):
+            assert not (await desktop.execute({**call, **extra})).success
+        assert not (await desktop.execute({**call, "control": "type"})).success
+        assert not decisions and not attempts
+        result = await desktop.execute(call)
+        assert result.success is (outcome == "allow")
+        if outcome == "allow":
+            assert (await desktop.execute(call)).success
+            assert attempts == ["mute", "mute"]
+            with pytest.raises(cu.HaltedError):
+                guard.check_sponsored_halt()
+        elif outcome in ("new_activity", "stop_after_wait"):
+            assert attempts == ["mute"]
+        else:
+            assert not attempts
+        assert decisions == [tool._backend.user_host]
+    finally:
+        await mounted()
         agent._ledger.stop()
         tool._ledger.stop()

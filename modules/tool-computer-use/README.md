@@ -69,3 +69,11 @@ While the sponsor keeps this episode alive, the user can keep using the Mac for 
 cannot adopt an existing browser window.
 
 For the installed SSH runner, set `edge_media_url` to the loopback URL served by the Mac test harness. The runner opens a separate Edge profile without requesting activation when the first admitted step finds the Mac idle. The target pins the window and document. Discovery and read-only connections start no browser.
+
+In an interactive Amplifier chat with a writable Edge fixture, the mounted
+`desktop` tool exposes `edge_media_step` and its named controls. If the
+sponsoring controller has a saved activity pause for this Mac, the chat can
+ask to resume the test window. An Allow response applies to that observation
+and the current test episode. A changed record, an explicit Stop, or an ended
+episode prevents further input under that decision. General desktop input
+continues to observe the saved pause.
