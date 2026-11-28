@@ -50,6 +50,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -110,7 +111,6 @@ def resolve_resume_command() -> str:
 DEFAULT_STATE_DIR = Path.home() / ".amplifier" / "computer-use" / "halt"
 
 _PRIVATE_DIR_MODE = 0o700
-_PRIVATE_FILE_MODE = 0o600
 
 #: Distinguishes a seeded-from-disk snapshot from a live sample
 #: (`presence.py`'s own `basis` values are `"idle_reconciliation"` and
@@ -248,10 +248,24 @@ def record_halt(
         ),
     )
     path = _path_for(platform, state_dir)
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp-{os.getpid()}")
-    tmp_path.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
-    os.chmod(tmp_path, _PRIVATE_FILE_MODE)
-    os.replace(tmp_path, path)  # atomic on the same filesystem
+    # A concurrent activity sample may replace the last observation. Keep
+    # an explicit operator cancellation independently until explicit resume.
+    stop_path = path.with_suffix(".stop")
+    writes = [(path, record)]
+    if snapshot.basis == "overlay_cancel":
+        writes.insert(0, (stop_path, record))
+    elif not stop_path.exists():
+        previous = load_halt(platform, state_dir=state_dir)
+        if previous and previous.reason == "cancelled via overlay Cancel button":
+            writes.insert(0, (stop_path, previous))
+    for destination, observation in writes:
+        fd, name = tempfile.mkstemp(dir=state_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+                json.dump(observation.to_dict(), tmp, indent=2)
+            os.replace(name, destination)
+        finally:
+            Path(name).unlink(missing_ok=True)
     logger.warning(
         "coexistence: durable halt record written for backend %r (%s) - a "
         "safety halt is retained; every future session for this backend "
@@ -276,6 +290,9 @@ def load_halt(
     the human still has to look and explicitly clear it either way.
     """
     path = _path_for(platform, state_dir)
+    stop_path = path.with_suffix(".stop")
+    if stop_path.exists():
+        path = stop_path
     if not path.exists():
         return None
     try:
@@ -312,9 +329,15 @@ def clear_halt(platform: str, *, state_dir: Path = DEFAULT_STATE_DIR) -> bool:
     Returns whether a record existed and was removed.
     """
     path = _path_for(platform, state_dir)
-    if not path.exists():
+    existed = False
+    for target in (path, path.with_suffix(".stop")):
+        try:
+            target.unlink()
+            existed = True
+        except FileNotFoundError:
+            pass
+    if not existed:
         return False
-    path.unlink()
     logger.warning(
         "coexistence: durable halt record for backend %r explicitly cleared "
         "- future sessions may drive again",
@@ -329,7 +352,9 @@ def list_halted_platforms(*, state_dir: Path = DEFAULT_STATE_DIR) -> list[str]:
     state to a human."""
     if not state_dir.exists():
         return []
-    return sorted(p.stem for p in state_dir.glob("*.json"))
+    return sorted(
+        {p.stem for p in state_dir.iterdir() if p.suffix in {".json", ".stop"}}
+    )
 
 
 def make_durable_halt_poll(
@@ -346,34 +371,11 @@ def make_durable_halt_poll(
     after that point succeeded, exactly the defect this closes (see the
     module docstring above for the real evaluation evidence).
 
-    The fix is to poll on every `before_event()` call, not just at
-    construction - but `load_halt()` does a full file read + JSON parse,
-    which is not something to pay on every elementary injected event
-    (`docs/designs/coexistence.md` \u00a75's per-sample cost budget: this
-    mechanism already does an in-process idle read on that same hot path,
-    and is sized in microseconds, not milliseconds). This closure keeps the
-    common case - no halt has ever been recorded for this platform - down
-    to exactly one `Path.stat()` syscall: `FileNotFoundError` short-circuits
-    before any read or parse happens. The heavier `load_halt()` path runs at
-    most ONCE per guard's lifetime: the moment it does run, the caller is
-    expected to call `CoexistenceGuard.seed_halted()` (additive-only, never
-    a clear), which flips `_halted` to `True` permanently - `before_event()`
-    stops calling this poll at all once halted (see its own docstring), so
-    there is nothing left to poll for the rest of that guard's life either
-    way.
-
-    Returns `None` when there is nothing to report (no record, or the
-    caller should keep going) - never raises for the common "no file" case,
-    since that is not a failure, it is the ordinary state of a machine
-    nobody has been detected on.
+    Poll the retained Stop and the last observed halt so a newly mounted
+    guard sees cancellation even if an older process replaced its observation.
     """
 
     def _poll() -> PresenceSnapshot | None:
-        path = _path_for(platform, state_dir)
-        try:
-            path.stat()
-        except FileNotFoundError:
-            return None
         persisted = load_halt(platform, state_dir=state_dir)
         return persisted.to_snapshot() if persisted is not None else None
 

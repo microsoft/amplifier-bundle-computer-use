@@ -297,3 +297,31 @@ def test_persisted_halt_round_trip_dict() -> None:
     )
     restored = PersistedHalt.from_dict(original.to_dict())
     assert restored == original
+
+
+def test_explicit_cancel_survives_subsequent_activity_and_new_guard(tmp_path):
+    from dataclasses import replace
+
+    saved_stop = replace(_snapshot(), basis="overlay_cancel", margin_ms=None)
+    record_halt("macos", saved_stop, reason="operator cancelled", state_dir=tmp_path)
+    record_halt("macos", _snapshot(), reason="activity", state_dir=tmp_path)
+    assert load_halt("macos", state_dir=tmp_path).reason == "operator cancelled"
+    (
+        tmp_path / "macos.json"
+    ).unlink()  # Older worker cleared only its last observation.
+    assert make_durable_halt_poll("macos", state_dir=tmp_path)() is not None
+    assert list_halted_platforms(state_dir=tmp_path) == ["macos"]
+    assert clear_halt("macos", state_dir=tmp_path)
+    assert load_halt("macos", state_dir=tmp_path) is None
+
+
+def test_old_overlay_stop_is_preserved_when_new_worker_records_activity(tmp_path):
+    import json
+
+    record_halt("macos", _snapshot(), reason="old activity", state_dir=tmp_path)
+    path = tmp_path / "macos.json"
+    previous = json.loads(path.read_text())
+    previous["reason"] = "cancelled via overlay Cancel button"
+    path.write_text(json.dumps(previous))
+    record_halt("macos", _snapshot(), reason="later activity", state_dir=tmp_path)
+    assert load_halt("macos", state_dir=tmp_path).reason == previous["reason"]

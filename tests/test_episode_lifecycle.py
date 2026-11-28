@@ -1270,3 +1270,110 @@ def test_episode_start_exception_owns_actual_adapter_never_launched_settlement(
     assert indicator.status()["process_settled"] is True
     assert result["indicator_settled"] and result["release_confirmed"]
     assert result["state"] == "interrupted" and not result["admission_open"]
+
+
+def test_remote_edge_runner_addresses_registered_fixture_and_keeps_stop(monkeypatch):
+    from amplifier_module_tool_computer_use import edge_media
+    from amplifier_module_tool_computer_use.wire import is_retryable
+
+    backend, indicator = _FakeBackend(), Indicator()
+    backend.name = "macos"
+    delivered = []
+    enrolled = []
+    window = MockEdgeWindow(delivered)
+    monkeypatch.setattr(edge_media, "MacEdgeFixture", lambda *args: window)
+    agent = RemoteAgent(
+        backend,
+        read_only=False,
+        require_episode=True,
+        indicator_factory=lambda: indicator,
+        edge_media_launcher=lambda: (
+            enrolled.append(True)
+            or {
+                "process": object(),
+                "profile": "/private/test-profile",
+                "url": "http://localhost:8123/media",
+                "check_binding": lambda: None,
+            }
+        ),
+    )
+    identity = {
+        "owner": "fixture",
+        "target": agent._episode_target,
+        "generation": new_episode_generation(),
+    }
+    try:
+        assert agent._dispatch(Request(1, "episode_begin", {"identity": identity})).ok
+
+        def step(**args):
+            return agent._dispatch(Request(2, "edge_media_step", args))
+
+        assert not is_retryable("edge_media_step")
+        assert not step(control="mute").ok
+        assert not step(control="mute", _episode=identity, pid=12).ok
+        assert not enrolled
+        assert step(control="mute", _episode=identity).result == {"dispatched": False}
+        assert delivered == []
+        agent._edge_fixture[1]._quiet_since -= 6
+        assert step(control="mute", _episode=identity).result == {"dispatched": True}
+        assert delivered == ["original mute button"]
+        assert agent._episode_notice(
+            Request(3, "episode_revoke", {"identity": identity})
+        )
+        assert not step(control="mute", _episode=identity).ok
+        assert delivered == ["original mute button"] and enrolled == [True]
+    finally:
+        agent._dispatch(Request(4, "episode_end", {"identity": identity}))
+        agent._ledger.stop()
+
+
+class MockEdgeWindow:
+    def __init__(self, delivered):
+        self.delivered = delivered
+
+    def idle_seconds(self):
+        return 30
+
+    def foreground(self):
+        return True
+
+    def locate(self, control):
+        assert control == "mute"
+        return "original mute button"
+
+    def press(self, recipient):
+        self.delivered.append(recipient)
+
+
+@run_async
+async def test_remote_media_host_rechecks_stop_after_zero_input_reply(monkeypatch):
+    from unittest.mock import Mock
+
+    from amplifier_module_tool_computer_use import edge_media
+
+    tool, agent, target = remote_rig()
+    target.name = tool._backend.presence_platform = "macos"
+    guard = Mock()
+    guard.check_sponsored_halt.side_effect = [None, PermissionError("operator stopped")]
+    tool._coexistence_guard = guard
+    delivered = []
+    monkeypatch.setattr(
+        edge_media, "MacEdgeFixture", lambda *args: MockEdgeWindow(delivered)
+    )
+    agent._edge_media_launcher = lambda: {
+        "process": object(),
+        "profile": "/private/test-profile",
+        "url": "http://localhost/media",
+        "check_binding": lambda: None,
+    }
+    try:
+        tool.begin_episode()
+        with pytest.raises(PermissionError, match="operator stopped"):
+            await tool.remote_edge_media_step("mute")
+        assert agent._edge_fixture is not None
+        assert guard.check_sponsored_halt.call_count == 2
+        assert delivered == []
+    finally:
+        tool.end_episode()
+        agent._ledger.stop()
+        tool._ledger.stop()

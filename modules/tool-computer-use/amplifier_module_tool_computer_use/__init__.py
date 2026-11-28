@@ -2196,6 +2196,55 @@ class ComputerTool:
             fixture.bind_companion_tab(companion_tab_title)
         return EdgeMediaRun(episode, identity, check_binding, fixture)
 
+    async def remote_edge_media_step(self, control):
+        """Dispatch a bounded step to the fixture owned by the target's launcher."""
+        binding = self._binding
+        identity = self._episode_identity
+        if (
+            not binding.is_remote
+            or binding.backend.presence_platform != "macos"
+            or not self._episode_enabled
+            or identity is None
+            or self._episode is not binding.backend
+            or self._observed_control is not None
+            or binding.coexistence_guard is None
+        ):
+            raise BackendError("no sponsored remote Mac fixture")
+        await asyncio.to_thread(self._ensure_announced)
+        binding = self._disclosed_binding(binding)
+        approval = await self._approve_write(
+            {"action": "edge_media_step", "control": control}, binding, True
+        )
+
+        def dispatch():
+            current = self._disclosed_binding(binding)
+            if (
+                not current.announced
+                or current.announce_refused is not None
+                or (current.gate_writes and approval is not self._write_approval)
+                or self._mouse_pending
+                or (current.ledger is not None and current.ledger.held_tokens)
+                or self._cleanup_started
+                or self._episode_fenced_status is not None
+            ):
+                raise BackendError("remote fixture interrupted")
+            with self._episode_admission(
+                "edge_media_step", binding, episode=binding.backend, identity=identity
+            ):
+                guard = binding.coexistence_guard
+                self._sync_remote_announcement_state(guard)
+                guard.check_sponsored_halt()
+                guard.pause.check()
+                return binding.backend.edge_media_step(identity, control)
+
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if await asyncio.to_thread(dispatch):
+                return
+            # The target acknowledged zero input. Check both ends again.
+            await asyncio.sleep(0.1)
+        raise TimeoutError("the Edge test window did not become ready")
+
     def episode_status(self) -> dict:
         if self._episode is None:
             return {"state": "idle", "release_confirmed": False, "workers": 0}

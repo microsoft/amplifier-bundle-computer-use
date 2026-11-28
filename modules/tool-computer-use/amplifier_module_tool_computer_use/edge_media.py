@@ -36,6 +36,7 @@ class EdgeMediaRun:
         self._quiet = quiet_seconds
         self._lock = threading.Lock()
         self._retired = False
+        self._quiet_since = None
 
     def press(self, control, *, timeout=60.0):
         """Press once, waiting through confirmed non-delivery only."""
@@ -45,42 +46,52 @@ class EdgeMediaRun:
             if self._retired:
                 raise FixtureUnavailable("this fixture binding is retired")
             deadline = time.monotonic() + timeout
-            quiet_since = None
-            try:
-                while time.monotonic() < deadline:
-                    self._check(stop)
-                    idle = self._fixture.idle_seconds()
-                    if not math.isfinite(idle) or idle < 0:
-                        raise FixtureUnavailable("Mac input activity is unavailable")
-                    now = time.monotonic()
-                    if self._fixture.foreground():
-                        if quiet_since is None:
-                            quiet_since = now
-                        if min(idle, now - quiet_since) >= self._quiet:
-                            # Locating an AX control may block. Check again at
-                            # dispatch, using the retained element as recipient.
-                            recipient = self._fixture.locate(control)
-                            self._check(stop)
-                            focused = self._fixture.foreground()
-                            last_idle = self._fixture.idle_seconds()
-                            if (
-                                focused
-                                and math.isfinite(last_idle)
-                                and last_idle >= self._quiet
-                            ):
-                                self._check(stop)
-                                if time.monotonic() >= deadline:
-                                    break
-                                self._fixture.press(recipient)
-                                return
-                            quiet_since = None
-                    else:
-                        quiet_since = None
-                    stop.wait(min(0.05, max(0, deadline - time.monotonic())))
-            except Exception:
-                self._retired = True
-                raise
+            while time.monotonic() < deadline:
+                if self._attempt(control, stop, deadline):
+                    return
+                stop.wait(min(0.05, max(0, deadline - time.monotonic())))
             raise TimeoutError("Edge did not become ready within the wait")
+
+    def try_press(self, control):
+        """A false result proves that this request dispatched no input."""
+        with self._lock, self._episode.admit(self._identity, controlling=True) as stop:
+            return self._attempt(control, stop, math.inf)
+
+    def _attempt(self, control, stop, deadline):
+        if self._retired:
+            raise FixtureUnavailable("this fixture binding is retired")
+        try:
+            self._check(stop)
+            focused = self._fixture.foreground()
+            idle = self._fixture.idle_seconds()
+            if not math.isfinite(idle) or idle < 0:
+                raise FixtureUnavailable("Mac input activity is unavailable")
+            now = time.monotonic()
+            if not focused:
+                self._quiet_since = None
+                return False
+            if self._quiet_since is None:
+                # Age on the first sample proves prior input quiet, not focus.
+                self._quiet_since = now
+            if min(idle, now - self._quiet_since) < self._quiet:
+                return False
+            recipient = self._fixture.locate(control)
+            if not self._fixture.foreground():
+                self._quiet_since = None
+                return False
+            idle = self._fixture.idle_seconds()
+            if not math.isfinite(idle) or idle < 0:
+                raise FixtureUnavailable("Mac input activity is unavailable")
+            self._check(stop)
+            if idle < self._quiet or time.monotonic() >= deadline:
+                self._quiet_since = None
+                return False
+            self._fixture.press(recipient)
+            self._quiet_since = None
+            return True
+        except Exception:
+            self._retired = True
+            raise
 
     def _check(self, stop):
         self._check_binding()

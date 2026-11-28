@@ -54,6 +54,7 @@ PAYLOAD_MODULES = (
     "wire.py",
     "ledger.py",
     "episode.py",
+    "edge_media.py",
     "agent_scratch_lease.py",
     "remote_agent.py",
     # The session-start disclosure channel (docs/designs/coexistence.md

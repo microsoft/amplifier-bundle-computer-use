@@ -51,3 +51,19 @@ pass the companion tab’s title as `companion_tab_title`. The run supports
 `background_tab` and `restore_tab` only if Edge exposes both original tabs as
 distinct accessibility elements. Browser keyboard zoom is unsupported by this
 receiver. The media harness must report it as unrun.
+
+A remote media test launcher can serve the same fixture on the regular runner
+transport. In the target process that already owns the disposable Edge browser,
+call `remote_agent.main(["--read-only=false"], edge_media_launcher=fixture)`.
+The one-shot `fixture()` returns the launcher's original `process`, `profile`,
+`url`, an optional `companion_tab_title` and a `check_binding` callback that
+raises if the local test run has stopped. The caller keeps its existing Stop
+and heartbeat handling active. No process, URL or window selector travels with
+a media action.
+
+On the sponsoring computer, await `ComputerTool.remote_edge_media_step("mute")`
+in the active Mac episode. The caller checks the current write policy and the
+target verifies the same episode and original fixture at each attempt. It
+waits again only on a correlated reply that explicitly reports zero input.
+A lost reply ends the step. An ordinary SSH worker with no fixture launcher
+cannot adopt an existing browser window.
