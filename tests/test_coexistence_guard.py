@@ -317,6 +317,52 @@ def test_guard_mounted_before_a_durable_halt_exists_still_halts_on_next_event(
         guard.before_event()
 
 
+def test_stop_supersedes_an_activity_pause_while_waiting(tmp_path):
+    from dataclasses import replace
+
+    from amplifier_module_tool_computer_use.halt_state import (
+        PERSISTED_BASIS,
+        PERSISTED_STOP_BASIS,
+        make_durable_halt_poll,
+        record_halt,
+    )
+    from amplifier_module_tool_computer_use.presence import Confidence, PresenceSnapshot
+
+    active = PresenceSnapshot(
+        state=PresenceState.HUMAN_ACTIVE,
+        confidence=Confidence.HIGH,
+        basis="idle_reconciliation",
+        last_human_input_ago_ms=12.0,
+        margin_ms=30.0,
+        guard_ms=5.0,
+        guard_measured=True,
+        sample_interval_ms=60.0,
+        latched_until_ms=None,
+    )
+    guard = CoexistenceGuard(
+        presence=PresenceMonitor(idle_source=lambda: 999999, platform="macos"),
+        release_all=lambda reason: [],
+        durable_halt_poll=make_durable_halt_poll("macos", state_dir=tmp_path),
+    )
+    record_halt("macos", active, reason="activity", state_dir=tmp_path)
+    with pytest.raises(HaltedError) as first:
+        guard.check_sponsored_halt()
+    assert first.value.snapshot.basis == PERSISTED_BASIS
+
+    record_halt(
+        "macos",
+        replace(active, basis="overlay_cancel"),
+        reason="Stop",
+        state_dir=tmp_path,
+    )
+    with pytest.raises(HaltedError, match="stopped at your request") as second:
+        guard.check_sponsored_halt()
+    assert second.value.snapshot.basis == PERSISTED_STOP_BASIS
+    record_halt("macos", active, reason="new activity", state_dir=tmp_path)
+    with pytest.raises(HaltedError, match="stopped at your request"):
+        guard.check_sponsored_halt()
+
+
 def test_durable_halt_poll_none_is_a_complete_no_op():
     """Every caller/test that predates defect 2's fix never supplies
     `durable_halt_poll` - confirm the default leaves behavior byte-for-byte

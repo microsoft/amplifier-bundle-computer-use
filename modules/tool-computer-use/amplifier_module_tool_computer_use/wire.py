@@ -67,6 +67,7 @@ WRITE_OPS = frozenset(
         "type_text",
         "focus_window",
         "set_clipboard",
+        "edge_media_step",
     }
 )
 CONTROL_OPS = frozenset(

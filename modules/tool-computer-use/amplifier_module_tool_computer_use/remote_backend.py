@@ -171,6 +171,18 @@ class RemoteBackend:
             self._episode_status_cache = result
         return result
 
+    def edge_media_step(self, identity, control):
+        """One action on the remote launcher's fixture. Never replay a lost reply."""
+        self.check_episode(identity)
+        result = self._call("edge_media_step", _episode=dict(identity), control=control)
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"dispatched"}
+            or type(result["dispatched"]) is not bool
+        ):
+            raise BackendError("Edge fixture dispatch was not acknowledged")
+        return result["dispatched"]
+
     def check_episode(self, identity):
         with self._episode_state_lock:
             if self._episode_fenced or identity != self._episode_identity:
@@ -346,8 +358,9 @@ class RemoteBackend:
             "ping",
             "announce_raise",
         }:
-            self.check_episode(self._episode_identity)
-            args["_episode"] = self._episode_identity
+            identity = args.get("_episode", self._episode_identity)
+            self.check_episode(identity)
+            args["_episode"] = identity
         exchange = (
             CURRENT_TARGET_CLOCK.get()
             if self.presence_platform == "windows-wsl2" and op_class == "write"

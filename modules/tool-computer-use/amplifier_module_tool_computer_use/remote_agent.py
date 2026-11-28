@@ -180,6 +180,7 @@ class RemoteAgent:
         read_only: bool = True,
         require_episode: bool = False,
         indicator_factory: Callable | None = None,
+        edge_media_launcher: Callable | None = None,
     ) -> None:
         self.backend = backend
         self.read_only = read_only
@@ -215,6 +216,12 @@ class RemoteAgent:
         self._episode_control_lock = threading.RLock()
         self._revoked_generations: set[tuple[str, str]] = set()
         self._episode_highwater = 0
+        # Set only by the target-side fixture launcher which owns the Edge
+        # process. Wire requests cannot choose a PID, window, URL, or profile.
+        self._edge_fixture = None
+        self._edge_launch_generation = None
+        self._edge_media_launcher = edge_media_launcher
+        self._edge_media_only = edge_media_launcher is not None
 
     def _make_indicator(self):
         if self._indicator_factory:
@@ -276,6 +283,7 @@ class RemoteAgent:
                 )
             if current is not None:
                 self._episode = None
+                self._edge_fixture = None
             if self._episode is None:
                 self._episode = Episode(
                     self._episode_target,
@@ -517,6 +525,8 @@ class RemoteAgent:
         except BackendError as exc:
             logger.warning("handshake: list_monitors unavailable: %s", exc)
         capabilities = ["capture_scaled", "held_ledger", "audit", "read_only"]
+        if self._edge_media_only:
+            capabilities.append("edge_media_fixture")
         return {
             "protocol": PROTOCOL_VERSION,
             "agent_sha256": _content_hash(),
@@ -632,6 +642,7 @@ class RemoteAgent:
             "type_text",
             "focus_window",
             "set_clipboard",
+            "edge_media_step",
         }
         if getattr(self, "_require_episode", False) and protected:
             try:
@@ -676,6 +687,17 @@ class RemoteAgent:
                 error_type="BackendError",
                 error_message=f"op {req.op!r} blocked: agent enforces read_only "
                 "(defence in depth - see docs/designs/remote-transport.md \u00a710.4)",
+            )
+        if (
+            self._edge_media_only
+            and op_class == "write"
+            and req.op not in {"edge_media_step", "release_all"}
+        ):
+            return Response(
+                id=req.id,
+                ok=False,
+                error_type="BackendError",
+                error_message="this runner only accepts Edge fixture controls",
             )
         handler = self._HANDLERS.get(req.op)
         if handler is None:
@@ -733,6 +755,101 @@ class RemoteAgent:
             )
 
     # -- op handlers --------------------------------------------------------
+
+    def bind_edge_media_fixture(
+        self,
+        identity,
+        process,
+        profile,
+        url,
+        check_binding,
+        *,
+        companion_tab_title=None,
+        window=None,
+    ):
+        """Enroll the launcher's own Edge in one already sponsored Mac episode."""
+        from .edge_media import EdgeMediaRun, FixtureUnavailable, MacEdgeFixture
+
+        with self._episode_control_lock:
+            episode = self._episode
+            if (
+                self.backend.name != "macos"
+                or self.read_only
+                or episode is None
+                or not self._require_episode
+                or self._edge_fixture is not None
+            ):
+                raise FixtureUnavailable("no available Mac fixture episode")
+            # Claim the slot before native lookup. A failed bind cannot enroll
+            # a lookalike window later under this generation.
+            generation = dict(identity)
+            if not episode.status(generation)["admission_open"]:
+                raise FixtureUnavailable("the fixture episode is closed")
+            self._edge_media_only = True
+            self._edge_fixture = (generation, None)
+
+        def eligible():
+            if (
+                self._disconnected.is_set()
+                or self._announce_cancelled
+                or self._announce_paused
+                or self._episode is not episode
+                or self.read_only
+                or self._mouse_pending
+                or self._ledger.held_tokens
+            ):
+                raise FixtureUnavailable("fixture input interrupted")
+            check_binding()
+
+        with episode.admit(generation):
+            eligible()
+            if window is None:
+                window = MacEdgeFixture(process, profile, url, self.backend)
+            if companion_tab_title is not None:
+                window.bind_companion_tab(companion_tab_title)
+            run = EdgeMediaRun(episode, generation, eligible, window)
+            with self._episode_control_lock:
+                eligible()
+                self._edge_fixture = (generation, run)
+
+    def _op_edge_media_step(self, args):
+        from .edge_media import MEDIA_CONTROLS
+
+        if (
+            set(args) != {"_episode", "control"}
+            or not isinstance(args["control"], str)
+            or args["control"] not in MEDIA_CONTROLS
+        ):
+            raise BackendError("expected a named Edge fixture control")
+        if not self._require_episode or self._episode is None or self.read_only:
+            raise EpisodeError("Edge fixture needs an admitted write episode")
+        if self._edge_fixture is None and self._edge_media_launcher is not None:
+            # This is a target-side callback supplied by the test launcher, not
+            # request data. Consume it once, including on failure or reconnect.
+            generation = args["_episode"]
+            if self._edge_launch_generation is None:
+                self._edge_launch_generation = dict(generation)
+            if (
+                self._edge_launch_generation != generation
+                or not self._episode.status(generation)["admission_open"]
+                or self._announce_cancelled
+                or self._announce_paused
+                or self._disconnected.is_set()
+                or self._mouse_pending
+                or self._ledger.held_tokens
+            ):
+                raise EpisodeError("fixture launch interrupted")
+            launcher, self._edge_media_launcher = self._edge_media_launcher, None
+            registration = launcher()
+            if registration is None:
+                # No input was sent. Only the original launcher and episode may poll.
+                self._edge_media_launcher = launcher
+                return {"dispatched": False}
+            self.bind_edge_media_fixture(args["_episode"], **registration)
+        entry = self._edge_fixture
+        if entry is None or entry[0] != args["_episode"] or entry[1] is None:
+            raise EpisodeError("no matching target-owned Edge fixture")
+        return {"dispatched": entry[1].try_press(args["control"])}
 
     def _op_probe(self, _args: dict[str, Any]) -> dict[str, Any]:
         p = self.backend.probe()
@@ -1046,6 +1163,7 @@ class RemoteAgent:
         "release_all": _op_release_all,
         "episode_begin": _op_episode_begin,
         "episode_status": _op_episode_status,
+        "edge_media_step": _op_edge_media_step,
         "episode_end": _op_episode_end,
         "bye": _op_bye,
     }
@@ -1135,7 +1253,10 @@ _LINUX_MODIFIER_KEYSYM = {
 }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, *, edge_media_launcher: Callable | None = None
+) -> int:
+    """Serve the normal transport, optionally embedded in an owned Edge fixture."""
     parser = argparse.ArgumentParser(description="Amplifier remote computer-use agent")
     parser.add_argument(
         "--deadman-seconds", type=float, default=DEFAULT_DEADMAN_SECONDS
@@ -1147,6 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
         help="'true' (default, safe) or 'false' - agent-side enforcement, "
         "defence in depth alongside the controller's own gate (\u00a710.4)",
     )
+    parser.add_argument("--edge-media-url", help="dedicated loopback media test page")
     args = parser.parse_args(argv)
 
     # Best-effort hygiene for whatever a hard-killed predecessor left behind -
@@ -1187,11 +1309,21 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("no backend available: %s", exc)
         return 1
 
+    managed = None
+    if args.edge_media_url is not None:
+        from .edge_launcher import EdgeLauncher
+
+        if backend.name != "macos" or edge_media_launcher is not None:
+            parser.error("Edge media mode requires the Mac target runner")
+        managed = EdgeLauncher(args.edge_media_url, backend)
+        edge_media_launcher = managed
+
     agent = RemoteAgent(
         backend,
         deadman_seconds=args.deadman_seconds,
         read_only=str(args.read_only).lower() != "false",
         require_episode=backend.name == "macos",
+        edge_media_launcher=edge_media_launcher,
     )
     agent.install_signal_handlers()
     try:
@@ -1201,6 +1333,9 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("agent loop crashed:\n%s", traceback.format_exc())
         agent._ledger.stop()
         return 1
+    finally:
+        if managed is not None:
+            managed.close()
     return 0
 
 

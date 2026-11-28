@@ -495,6 +495,9 @@ def remote_rig():
         user_host = "inert"
         port = None
 
+        def close(self):
+            pass
+
         def send(self, line):
             req = json.loads(line)
             return agent._dispatch(Request(**req)).encode()
@@ -1270,3 +1273,329 @@ def test_episode_start_exception_owns_actual_adapter_never_launched_settlement(
     assert indicator.status()["process_settled"] is True
     assert result["indicator_settled"] and result["release_confirmed"]
     assert result["state"] == "interrupted" and not result["admission_open"]
+
+
+def test_remote_edge_runner_addresses_registered_fixture_and_keeps_stop(monkeypatch):
+    from amplifier_module_tool_computer_use import edge_media
+    from amplifier_module_tool_computer_use.wire import is_retryable
+
+    backend, indicator = _FakeBackend(), Indicator()
+    backend.name = "macos"
+    delivered = []
+    enrolled = []
+    window = MockEdgeWindow(delivered)
+    monkeypatch.setattr(edge_media, "MacEdgeFixture", lambda *args: window)
+    agent = RemoteAgent(
+        backend,
+        read_only=False,
+        require_episode=True,
+        indicator_factory=lambda: indicator,
+        edge_media_launcher=lambda: (
+            enrolled.append(True)
+            or {
+                "process": object(),
+                "profile": "/private/test-profile",
+                "url": "http://localhost:8123/media",
+                "check_binding": lambda: None,
+            }
+        ),
+    )
+    identity = {
+        "owner": "fixture",
+        "target": agent._episode_target,
+        "generation": new_episode_generation(),
+    }
+    try:
+        assert agent._dispatch(Request(1, "episode_begin", {"identity": identity})).ok
+
+        def step(**args):
+            return agent._dispatch(Request(2, "edge_media_step", args))
+
+        assert not is_retryable("edge_media_step")
+        assert not agent._dispatch(
+            Request(2, "key", {"_episode": identity, "combo": "A"})
+        ).ok
+        assert not step(control="unknown", _episode=identity).ok
+        assert not step(control="mute").ok
+        assert not step(control="mute", _episode=identity, pid=12).ok
+        assert not enrolled
+        assert step(control="mute", _episode=identity).result == {"dispatched": False}
+        assert delivered == []
+        agent._edge_fixture[1]._quiet_since -= 6
+        assert step(control="mute", _episode=identity).result == {"dispatched": True}
+        assert delivered == ["original mute button"]
+        assert agent._episode_notice(
+            Request(3, "episode_revoke", {"identity": identity})
+        )
+        assert not step(control="mute", _episode=identity).ok
+        assert delivered == ["original mute button"] and enrolled == [True]
+    finally:
+        agent._dispatch(Request(4, "episode_end", {"identity": identity}))
+        agent._ledger.stop()
+
+
+class MockEdgeWindow:
+    def __init__(self, delivered):
+        self.delivered = delivered
+
+    def idle_seconds(self):
+        return 30
+
+    def foreground(self):
+        return True
+
+    def locate(self, control):
+        assert control == "mute"
+        return "original mute button"
+
+    def press(self, recipient):
+        self.delivered.append(recipient)
+
+
+@run_async
+async def test_remote_media_host_rechecks_stop_after_zero_input_reply(monkeypatch):
+    from unittest.mock import Mock
+
+    from amplifier_module_tool_computer_use import edge_media
+
+    tool, agent, target = remote_rig()
+    target.name = tool._backend.presence_platform = "macos"
+    guard = Mock()
+    guard.check_sponsored_halt.side_effect = [
+        None,
+        None,
+        PermissionError("operator stopped"),
+    ]
+    tool._coexistence_guard = guard
+    delivered = []
+    monkeypatch.setattr(
+        edge_media, "MacEdgeFixture", lambda *args: MockEdgeWindow(delivered)
+    )
+    agent._edge_media_launcher = lambda: {
+        "process": object(),
+        "profile": "/private/test-profile",
+        "url": "http://localhost/media",
+        "check_binding": lambda: None,
+    }
+    try:
+        tool.begin_episode()
+        with pytest.raises(PermissionError, match="operator stopped"):
+            await tool.remote_edge_media_step("mute")
+        assert agent._edge_fixture is not None
+        assert guard.check_sponsored_halt.call_count == 3
+        assert delivered == []
+    finally:
+        tool.end_episode()
+        agent._ledger.stop()
+        tool._ledger.stop()
+
+
+@run_async
+async def test_remote_media_remains_pending_during_long_activity(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    tool, agent, target = remote_rig()
+    target.name = tool._backend.presence_platform = "macos"
+    tool._coexistence_guard = Mock()
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(cu, "time", SimpleNamespace(monotonic=clock, time=time.time))
+    attempts = []
+
+    def dispatch(identity, control):
+        attempts.append((dict(identity), control))
+        clock.return_value = 120
+        return len(attempts) == 2
+
+    monkeypatch.setattr(tool._backend, "edge_media_step", dispatch)
+    try:
+        identity = tool.begin_episode()["identity"]
+        await tool.remote_edge_media_step("mute")
+        assert attempts == [(identity, "mute")] * 2
+    finally:
+        tool.end_episode()
+        agent._ledger.stop()
+        tool._ledger.stop()
+
+
+@run_async
+@pytest.mark.parametrize(
+    "outcome",
+    ["allow", "deny", "stop_during_approval", "stop_after_wait", "new_activity"],
+)
+async def test_desktop_chat_edge_resume(monkeypatch, outcome):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from amplifier_module_tool_computer_use.halt_state import (
+        PERSISTED_STOP_BASIS,
+        PersistedHalt,
+    )
+
+    tool, agent, target = remote_rig()
+    desktop = cu.DesktopTool(tool)
+    target.name = tool._backend.presence_platform = "macos"
+
+    def schema():
+        return desktop.input_schema["properties"]
+
+    assert "edge_media_step" not in schema()["action"]["enum"]
+    tool._backend.handshake["capabilities"] = ["edge_media_fixture"]
+    assert "edge_media_step" in schema()["action"]["enum"]
+    assert "mute" in schema()["control"]["enum"]
+    key = cu._halt_key(tool._backend)
+    record = PersistedHalt(
+        key,
+        100,
+        "halted: a human at this machine produced input 1ms ago",
+        1,
+        500,
+        10,
+        True,
+    )
+    records = {key: record}
+    monkeypatch.setattr(cu, "load_halt", records.get)
+    guard = Mock()
+
+    def check():
+        raise cu.HaltedError(records[key].to_snapshot())
+
+    guard.check_sponsored_halt.side_effect = check
+    tool._coexistence_guard = guard
+    decisions, attempts = [], []
+
+    async def decide(prompt, options, timeout, default):
+        assert options == ["Allow", "Deny"] and default == "deny" and timeout > 0
+        assert tool._backend.user_host in prompt
+        decisions.append(tool._backend.user_host)
+        if outcome == "stop_during_approval":
+            records[key] = replace(record, basis=PERSISTED_STOP_BASIS)
+        return "Deny" if outcome == "deny" else "Allow"
+
+    coordinator = MockCoordinator()
+    coordinator.register_capability("approval.interactive", True)
+    coordinator.approval_system = Mock(interactive=True, request_approval=decide)
+    monkeypatch.setattr(cu, "_select_and_build", lambda cfg: tool)
+    mounted = await cu.mount(coordinator)
+    desktop = coordinator.get("tools", "desktop")
+
+    def deliver(identity, control):
+        attempts.append(control)
+        if outcome == "stop_after_wait":
+            records[key] = replace(record, basis=PERSISTED_STOP_BASIS)
+            return False
+        if outcome == "new_activity":
+            records[key] = replace(record, detected_at=101)
+            return False
+        return True
+
+    monkeypatch.setattr(tool._backend, "edge_media_step", deliver)
+    try:
+        tool.begin_episode()
+        call = {"action": "edge_media_step", "control": "mute"}
+        for extra in ({"approved": True}, {"window": "other"}):
+            assert not (await desktop.execute({**call, **extra})).success
+        assert not (await desktop.execute({**call, "control": "type"})).success
+        assert not decisions and not attempts
+        result = await desktop.execute(call)
+        assert result.success is (outcome == "allow")
+        if outcome == "allow":
+            assert (await desktop.execute(call)).success
+            assert attempts == ["mute", "mute"]
+            with pytest.raises(cu.HaltedError):
+                guard.check_sponsored_halt()
+        elif outcome in ("new_activity", "stop_after_wait"):
+            assert attempts == ["mute"]
+        else:
+            assert not attempts
+        assert decisions == [tool._backend.user_host]
+    finally:
+        await mounted()
+        agent._ledger.stop()
+        tool._ledger.stop()
+
+
+@run_async
+@pytest.mark.parametrize(
+    "answer", ["go ahead", "no", "cancel", "stop", "other connection"]
+)
+async def test_codex_edge_reply_belongs_to_live_request(monkeypatch, answer):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from amplifier_module_tool_computer_use.halt_state import PersistedHalt
+
+    tool, agent, target = remote_rig()
+    target.name = tool._backend.presence_platform = "macos"
+    tool._backend.handshake["capabilities"] = ["edge_media_fixture"]
+    key = cu._halt_key(tool._backend)
+    record = PersistedHalt(
+        key,
+        100,
+        "halted: a human at this machine produced input 1ms ago",
+        1,
+        500,
+        10,
+        True,
+    )
+    monkeypatch.setattr(cu, "load_halt", {key: record}.get)
+    guard = Mock()
+    guard.check_sponsored_halt.side_effect = cu.HaltedError(record.to_snapshot())
+    tool._coexistence_guard = guard
+    dispatch = Mock(return_value=True)
+    monkeypatch.setattr(tool._backend, "edge_media_step", dispatch)
+    controller = cu.EpisodeController(tool)
+    handlers, forms = {}, []
+    session = Mock()
+    request = SimpleNamespace(session=session)
+    server = Mock()
+    server.tool.side_effect = lambda: lambda f: handlers.setdefault(f.__name__, f)
+    server.get_context.return_value = SimpleNamespace(
+        request_context=request, request_id=17
+    )
+
+    async def form(**kw):
+        forms.append(kw)
+        if answer == "stop":
+            await handlers["stop_edge_test"]()
+        return SimpleNamespace(
+            action="cancel" if answer == "cancel" else "accept",
+            content={"answer": "go ahead" if answer == "stop" else answer},
+        )
+
+    session.elicit_form = form
+    try:
+        identity = tool.begin_episode()["identity"]
+        async with controller.codex_edge_tools(
+            identity["generation"], server=server, session=session
+        ):
+            if answer == "other connection":
+                request.session = object()
+            step = handlers["edge_media_step"]
+            if answer == "go ahead":
+                assert await step("mute") == {"dispatched": True}
+                dispatch.assert_called_once_with(identity, "mute")
+            else:
+                with pytest.raises((PermissionError, cu.BackendError)):
+                    await step("mute")
+                dispatch.assert_not_called()
+            if answer != "other connection":
+                assert len(forms) == 1
+                assert forms[0]["related_request_id"] == 17
+                assert tool._backend.user_host in forms[0]["message"]
+            else:
+                assert not forms
+            with pytest.raises(cu.BackendError):
+                async with controller.codex_edge_tools(
+                    identity["generation"], server=server, session=Mock()
+                ):
+                    pytest.fail("a second chat adopted the same test")
+        request.session = session
+        count = dispatch.call_count
+        with pytest.raises(PermissionError, match="connection is closed"):
+            await step("mute")
+        assert dispatch.call_count == count
+    finally:
+        tool.end_episode()
+        agent._ledger.stop()
+        tool._ledger.stop()

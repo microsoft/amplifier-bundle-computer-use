@@ -36,7 +36,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -75,6 +75,7 @@ from .guard_diagnostics import (
     typing_unit as diagnostic_typing_unit,
 )
 from .halt_state import (
+    OVERLAY_CANCEL_REASON,
     load_halt,
     make_durable_halt_poll,
     record_halt,
@@ -421,6 +422,9 @@ class ComputerTool:
         # The hook installs stable policy via the public ApprovalSystem. Decisions
         # live only in the executing coroutine, never in cross-hook grant slots.
         self._write_approval: Callable | None = None
+        self._edge_resume_approval: Callable | None = None
+        self._edge_resume_scope = None
+        self._edge_resume_lock = asyncio.Lock()
         # Reporting-only configuration for doctor; never execution authority.
         self._unattended_writes_ok: bool = False
         # Per-monitor targeting (see monitors.py): default is "primary", i.e. one
@@ -2150,6 +2154,189 @@ class ComputerTool:
             # Direct clients get a finite 120s reasoning-gap lease renewed only
             # by actual calls. Hosts call the capability's heartbeat explicitly.
             return result
+
+    def bind_edge_media_fixture(
+        self, process, profile, url, *, companion_tab_title=None
+    ):
+        """Bind native media controls for a local, already sponsored test launcher."""
+        from .edge_media import EdgeMediaRun, FixtureUnavailable, MacEdgeFixture
+
+        binding = self._binding
+        episode = self._episode
+        identity = self._episode_identity
+        if (
+            not self._episode_enabled
+            or episode is None
+            or identity is None
+            or binding.backend.name != "macos"
+            or binding.is_remote
+            or self._observed_control is not None
+            or binding.coexistence_guard is None
+            or binding.coexistence_guard.operator_presence_override is not None
+        ):
+            raise FixtureUnavailable("fixture requires a local guarded Mac episode")
+
+        def check_binding():
+            if (
+                binding is not self._binding
+                or not binding.announced
+                or binding.announce_refused is not None
+                or binding.read_only
+                or binding.gate_writes
+                or self._cleanup_started
+                or self._episode_fenced_status is not None
+                or self._episode is not episode
+                or self._episode_identity != identity
+                or self._mouse_pending
+                or (binding.ledger is not None and binding.ledger.held_tokens)
+            ):
+                raise FixtureUnavailable("fixture does not have an admitted write")
+            binding.coexistence_guard.check_sponsored_halt()
+            binding.coexistence_guard.pause.check()
+
+        check_binding()
+        fixture = MacEdgeFixture(process, profile, url, binding.backend)
+        if companion_tab_title is not None:
+            fixture.bind_companion_tab(companion_tab_title)
+        return EdgeMediaRun(episode, identity, check_binding, fixture)
+
+    def _has_edge_fixture(self):
+        binding = self._binding
+        return (
+            binding.is_remote
+            and not binding.read_only
+            and self._episode_enabled
+            and getattr(binding.backend, "presence_platform", None) == "macos"
+            and "edge_media_fixture"
+            in (getattr(binding.backend, "handshake", None) or {}).get(
+                "capabilities", ()
+            )
+        )
+
+    def _edge_activity_scope(self, binding, identity, snapshot):
+        # Only an actual input observation on this exact machine is eligible.
+        # A platform-wide, corrupt, unknown or explicit Stop record stays latched.
+        from .halt_state import PERSISTED_BASIS
+
+        key = _halt_key(binding.backend)
+        legacy = _legacy_halt_key(binding.backend)
+        if snapshot.basis != PERSISTED_BASIS or not legacy or load_halt(legacy):
+            return None
+        record = load_halt(key)
+        if (
+            record is None
+            or record.platform != key
+            or record.basis is not None
+            or not record.reason.startswith(
+                "halted: a human at this machine produced input "
+            )
+            or not math.isfinite(record.detected_at)
+            or record.detected_at <= 0
+            or record.last_human_input_ago_ms is None
+            or not math.isfinite(record.last_human_input_ago_ms)
+            or record.last_human_input_ago_ms < 0
+            or record.margin_ms is None
+            or not math.isfinite(record.margin_ms)
+            or not (record.margin_ms > record.guard_ms >= 0)
+            or record.to_snapshot() != snapshot
+        ):
+            return None
+        return (binding.backend, identity["generation"], record)
+
+    async def _edge_activity_consent(self, binding, identity, ask):
+        guard = binding.coexistence_guard
+        try:
+            guard.check_sponsored_halt()
+        except HaltedError as exc:
+            if not self._has_edge_fixture() or ask is None:
+                raise
+            scope = self._edge_activity_scope(binding, identity, exc.snapshot)
+            if scope is None:
+                raise
+            async with self._edge_resume_lock:
+                if self._edge_resume_scope != scope:
+                    if not await ask(binding.backend.user_host):
+                        raise PermissionError(
+                            "The Edge test window is still paused."
+                        ) from exc
+                    self._disclosed_binding(binding)
+                    binding.backend.check_episode(identity)
+                    if (
+                        self._edge_activity_scope(binding, identity, exc.snapshot)
+                        != scope
+                    ):
+                        raise BackendError("The saved activity pause changed.") from exc
+                    self._edge_resume_scope = scope
+            return scope
+        return None
+
+    async def remote_edge_media_step(self, control):
+        """Dispatch a bounded step to the fixture owned by the target's launcher."""
+        return await self._remote_edge_media_step(control, self._edge_resume_approval)
+
+    async def _remote_edge_media_step(self, control, ask):
+        from .edge_media import MEDIA_CONTROLS
+
+        if not isinstance(control, str) or control not in MEDIA_CONTROLS:
+            raise BackendError("unsupported window-bound Edge control")
+        binding = self._binding
+        identity = self._episode_identity
+        if (
+            not binding.is_remote
+            or binding.backend.presence_platform != "macos"
+            or not self._episode_enabled
+            or identity is None
+            or self._episode is not binding.backend
+            or self._observed_control is not None
+            or binding.coexistence_guard is None
+        ):
+            raise BackendError("no sponsored remote Mac fixture")
+        activity_scope = await self._edge_activity_consent(binding, identity, ask)
+        binding.coexistence_guard.pause.check()
+        await asyncio.to_thread(self._ensure_announced)
+        binding = self._disclosed_binding(binding)
+        approval = await self._approve_write(
+            {"action": "edge_media_step", "control": control}, binding, True
+        )
+
+        def dispatch():
+            current = self._disclosed_binding(binding)
+            if (
+                not current.announced
+                or current.announce_refused is not None
+                or (current.gate_writes and approval is not self._write_approval)
+                or self._mouse_pending
+                or (current.ledger is not None and current.ledger.held_tokens)
+                or self._cleanup_started
+                or self._episode_fenced_status is not None
+            ):
+                raise BackendError("remote fixture interrupted")
+            with self._episode_admission(
+                "edge_media_step", binding, episode=binding.backend, identity=identity
+            ):
+                guard = binding.coexistence_guard
+                self._sync_remote_announcement_state(guard)
+                try:
+                    guard.check_sponsored_halt()
+                except HaltedError as exc:
+                    if (
+                        activity_scope is None
+                        or self._edge_resume_scope != activity_scope
+                        or self._edge_activity_scope(binding, identity, exc.snapshot)
+                        != activity_scope
+                    ):
+                        raise
+                guard.pause.check()
+                return binding.backend.edge_media_step(identity, control)
+
+        # The host owns the episode deadline. A user can work for longer than
+        # a minute while that same episode remains live. Each poll still goes
+        # through disclosure, Stop, and target-side episode admission.
+        while True:
+            if await asyncio.to_thread(dispatch):
+                return
+            # The target acknowledged zero input. Check both ends again.
+            await asyncio.sleep(0.1)
 
     def episode_status(self) -> dict:
         if self._episode is None:
@@ -3937,7 +4124,7 @@ class DesktopTool:
 
     @property
     def input_schema(self) -> dict[str, Any]:
-        return {
+        schema = {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": DESKTOP_ACTIONS},
@@ -3975,6 +4162,18 @@ class DesktopTool:
             },
             "required": ["action"],
         }
+
+        if self._computer is not None and self._computer._has_edge_fixture():
+            from .edge_media import MEDIA_CONTROLS
+
+            properties = schema["properties"]
+            properties["action"]["enum"] = [*DESKTOP_ACTIONS, "edge_media_step"]
+            properties["control"] = {
+                "type": "string",
+                "enum": sorted(MEDIA_CONTROLS),
+                "description": "Media control in this session's Edge test window.",
+            }
+        return schema
 
     async def execute(self, input: dict[str, Any]) -> ToolResult:
         invocation_episode = self._computer._episode_identity
@@ -4028,6 +4227,17 @@ class DesktopTool:
         input = copy.deepcopy(input)
         action = input.get("action")
         action = action.strip() if isinstance(action, str) else action
+        if action == "edge_media_step" and self._computer._has_edge_fixture():
+            try:
+                if set(input) != {"action", "control"}:
+                    raise ValueError("edge_media_step accepts only control")
+                await self._computer.remote_edge_media_step(input["control"])
+                return ToolResult(success=True, output={"dispatched": True})
+            except Exception as exc:
+                return ToolResult(
+                    success=False,
+                    error={"message": str(exc), "type": type(exc).__name__},
+                )
         if action not in DESKTOP_ACTIONS:
             return ToolResult(
                 success=False, error={"message": f"unknown action {action!r}"}
@@ -4988,7 +5198,7 @@ def _on_overlay_cancel(guard: CoexistenceGuard, backend_name: str) -> None:
         sample_interval_ms=None,
         latched_until_ms=None,
     )
-    record_halt(backend_name, snap, reason="cancelled via overlay Cancel button")
+    record_halt(backend_name, snap, reason=OVERLAY_CANCEL_REASON)
     logger.warning(
         "coexistence: human clicked Cancel via overlay (backend=%r) - a "
         "durable halt record was written; every write on this backend is "
@@ -5871,6 +6081,7 @@ class EpisodeController:
 
     def __init__(self, computer):
         self.computer = computer
+        self._codex_generation = None
 
     async def begin(self) -> dict:
         if not self.computer._episode_enabled:
@@ -5883,6 +6094,31 @@ class EpisodeController:
             }
         await asyncio.to_thread(self.computer._ensure_announced)
         return await asyncio.to_thread(self.computer.begin_episode, explicit=True)
+
+    @asynccontextmanager
+    async def codex_edge_tools(self, generation, *, server, session):
+        """Attach tools to a host-paired Codex session for this live test only."""
+        from .codex_edge import register_tools
+
+        self._identity(generation)
+        if not self.computer._has_edge_fixture():
+            raise BackendError("No writable Mac Edge fixture is connected.")
+        if self._codex_generation == generation:
+            raise BackendError("This Edge test already has a paired chat.")
+        disconnected = asyncio.Event()
+        register_tools(self, generation, server, session, disconnected=disconnected)
+        self._codex_generation = generation
+        try:
+            yield
+        finally:
+            disconnected.set()
+            # The paired host owns the transport lifetime. A disconnect closes
+            # this generation even when the model never called stop_edge_test.
+            if (
+                self.computer._episode_identity
+                and self.computer._episode_identity["generation"] == generation
+            ):
+                await self.end(generation, interrupted=True)
 
     def _identity(self, generation):
         identity = self.computer._episode_identity
@@ -5987,6 +6223,27 @@ async def _mount_backend(coordinator: Any, cfg: dict[str, Any]) -> dict[str, Any
     episodes = EpisodeController(computer)
     register_capability = getattr(coordinator, "register_capability", None)
     get_capability = getattr(coordinator, "get_capability", None)
+
+    async def approve_edge_resume(target: str) -> bool:
+        approval = getattr(coordinator, "approval_system", None)
+        if (
+            not callable(get_capability)
+            or get_capability("approval.interactive") is not True
+            or getattr(approval, "interactive", False) is not True
+        ):
+            raise PermissionError(
+                "Connect an interactive chat to resume the Edge test window."
+            )
+        decision = await approval.request_approval(
+            prompt=f"Resume media checks in the Edge test window on {target} when idle? "
+            "Your keyboard or mouse pauses the checks. Stop ends them.",
+            options=["Allow", "Deny"],
+            timeout=300.0,
+            default="deny",
+        )
+        return decision == "Allow"
+
+    computer._edge_resume_approval = approve_edge_resume
     previous_episodes = (
         get_capability("computer_use.episodes") if callable(get_capability) else None
     )

@@ -90,6 +90,7 @@ def _valid_record(value):
             "live_presence",
             "live_safety",
             "durable_presence",
+            "durable_stop",
             "durable_safety",
         },
         "receipt_status": {"invalid", "accepted", "not_recorded"},
@@ -154,7 +155,11 @@ def _observation(value):
 
 def _origin(halted, snapshot):
     # Lazy to keep PresenceMonitor's identity factory free of import cycles.
-    from .halt_state import PERSISTED_BASIS, PERSISTED_UNKNOWN_BASIS
+    from .halt_state import (
+        PERSISTED_BASIS,
+        PERSISTED_STOP_BASIS,
+        PERSISTED_UNKNOWN_BASIS,
+    )
 
     if not halted:
         return "none"
@@ -164,6 +169,8 @@ def _origin(halted, snapshot):
     basis = fields.get("basis")
     # These fixed labels are the guard's existing durable provenance, not file
     # hashes, timing deductions, or a claim about the physical input's author.
+    if basis == PERSISTED_STOP_BASIS:
+        return "durable_stop"
     if basis == PERSISTED_BASIS:
         return "durable_presence"
     if type(basis) is str and basis.startswith(PERSISTED_UNKNOWN_BASIS + ":"):

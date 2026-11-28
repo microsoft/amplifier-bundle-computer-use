@@ -97,6 +97,7 @@ class _SharedEntry:
     ) -> None:
         self.key = key
         self.transport = transport
+        self.edge_media_url = None
         self.refcount = 0
         self.handshake: dict[str, Any] | None = None
         self.broken = False
@@ -214,7 +215,10 @@ class SharedTransportHandle:
 
 
 def acquire_shared_transport(
-    key: tuple[str, str, int | None], factory: Callable[[], SshTransport]
+    key: tuple[str, str, int | None],
+    factory: Callable[[], SshTransport],
+    *,
+    edge_media_url: str | None = None,
 ) -> SharedTransportHandle:
     """Return a handle onto the shared `SshTransport` for `key`, creating one
     via `factory()` if none exists yet (or the previous one was retired).
@@ -229,7 +233,12 @@ def acquire_shared_transport(
         entry = _registry.get(key)
         if entry is None or entry.broken:
             entry = _SharedEntry(key, factory())
+            entry.edge_media_url = edge_media_url
             _registry[key] = entry
+        elif entry.edge_media_url != edge_media_url:
+            raise SshConnectError(
+                "this connection already belongs to a different desktop or Edge fixture session"
+            )
         entry.refcount += 1
     return SharedTransportHandle(entry)
 

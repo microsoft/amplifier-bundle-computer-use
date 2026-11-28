@@ -54,6 +54,10 @@ PAYLOAD_MODULES = (
     "wire.py",
     "ledger.py",
     "episode.py",
+    "edge_media.py",
+    "edge_launcher.py",
+    "edge_keyboard.py",
+    "macos_accessibility.py",
     "agent_scratch_lease.py",
     "remote_agent.py",
     # The session-start disclosure channel (docs/designs/coexistence.md
@@ -265,7 +269,9 @@ def _resolve_uv_command(
 _SIZE_LINE_RE = re.compile(rb"^\d+$")
 
 
-def _bootstrap_stub(deadman_seconds: float, read_only: bool) -> str:
+def _bootstrap_stub(
+    deadman_seconds: float, read_only: bool, edge_media_url: str | None = None
+) -> str:
     """The pure-Python stub run as the SSH remote command's payload consumer.
 
     Reads a `SIZE\\n` line, then exactly that many raw bytes
@@ -299,6 +305,15 @@ def _bootstrap_stub(deadman_seconds: float, read_only: bool) -> str:
     atexit cleanup, not a replacement for it.
     """
     read_only_arg = "true" if read_only else "false"
+    argv = [
+        "remote_agent",
+        f"--deadman-seconds={deadman_seconds}",
+        f"--read-only={read_only_arg}",
+    ]
+    if edge_media_url is not None:
+        from .edge_launcher import fixture_url
+
+        argv.extend(["--edge-media-url", fixture_url(edge_media_url)])
     # Restrict even older Python 3.11 patch releases without tar filters to
     # our fixed, regular-file manifest. Never fall back to arbitrary extraction.
     allowed_names = tuple(f"{_PACKAGE_NAME}/{name}" for name in PAYLOAD_MODULES)
@@ -325,8 +340,7 @@ def _bootstrap_stub(deadman_seconds: float, read_only: bool) -> str:
         "from amplifier_cu_agent.agent_scratch_lease import acquire_agent_lease;"
         "lease_fd=acquire_agent_lease(w);"
         "os.environ['AMPLIFIER_CU_AGENT_SHA256']=d;"
-        f"sys.argv=['remote_agent','--deadman-seconds={deadman_seconds}',"
-        f"'--read-only={read_only_arg}'];"
+        f"sys.argv={argv!r};"
         "runpy.run_module('amplifier_cu_agent.remote_agent',run_name='__main__')"
     )
 
@@ -351,7 +365,9 @@ class SshTransport:
         read_only: bool = True,
         with_pillow: bool = True,
         port: int | None = None,
+        edge_media_url: str | None = None,
     ) -> None:
+        self.edge_media_url = edge_media_url
         self.user_host = user_host
         self._package_dir = package_dir
         self._ssh_path = ssh_path
@@ -378,7 +394,9 @@ class SshTransport:
         self._sent_sha256 = hashlib.sha256(payload).hexdigest()
 
         uv_cmd = _resolve_uv_command(self.user_host, self._ssh_path, port=self.port)
-        stub = _bootstrap_stub(self._deadman_seconds, self._read_only)
+        stub = _bootstrap_stub(
+            self._deadman_seconds, self._read_only, self.edge_media_url
+        )
         if self._with_pillow:
             # Mirrors this bundle's own pyproject.toml dependency markers
             # exactly (pyobjc-framework-Quartz only on darwin, python-xlib

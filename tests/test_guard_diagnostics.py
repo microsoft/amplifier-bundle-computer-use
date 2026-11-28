@@ -28,6 +28,7 @@ from amplifier_module_tool_computer_use.coexistence_guard import CoexistenceGuar
 from amplifier_module_tool_computer_use.geometry import Display
 from amplifier_module_tool_computer_use.halt_state import (
     PERSISTED_BASIS,
+    PERSISTED_STOP_BASIS,
     PERSISTED_UNKNOWN_BASIS,
 )
 from amplifier_module_tool_computer_use.observed_control import ObservedControl
@@ -229,6 +230,7 @@ def test_same_guard_33_receipts_vs_other_guard_and_unattributed_advance(rig):
     ("basis", "state", "origin"),
     [
         (PERSISTED_BASIS, PresenceState.HUMAN_ACTIVE, "durable_presence"),
+        (PERSISTED_STOP_BASIS, PresenceState.HUMAN_ACTIVE, "durable_stop"),
         (
             PERSISTED_UNKNOWN_BASIS + ":target_clock_unreadable",
             PresenceState.UNKNOWN,

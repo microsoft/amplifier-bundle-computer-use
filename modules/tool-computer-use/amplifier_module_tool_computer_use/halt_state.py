@@ -50,9 +50,10 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -110,13 +111,14 @@ def resolve_resume_command() -> str:
 DEFAULT_STATE_DIR = Path.home() / ".amplifier" / "computer-use" / "halt"
 
 _PRIVATE_DIR_MODE = 0o700
-_PRIVATE_FILE_MODE = 0o600
 
 #: Distinguishes a seeded-from-disk snapshot from a live sample
 #: (`presence.py`'s own `basis` values are `"idle_reconciliation"` and
 #: `"idle_unreadable"`) - never invent a fake "this was just measured" basis
 #: for a fact that is actually a memory of a PRIOR session.
 PERSISTED_BASIS = "persisted_halt_from_prior_session"
+PERSISTED_STOP_BASIS = "persisted_operator_stop"
+OVERLAY_CANCEL_REASON = "cancelled via overlay Cancel button"
 PERSISTED_UNKNOWN_BASIS = "persisted_target_clock_failure"
 TARGET_CLOCK_FAILURE_BASES = frozenset(
     {
@@ -139,7 +141,7 @@ class PersistedHalt:
     guard_ms: float
     guard_measured: bool
     # Absent in old records: retain their original human-detection semantics.
-    # Only new, explicitly UNKNOWN target-clock halts populate this field.
+    # New records also identify explicit Stop and unknown target-clock failures.
     basis: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -175,7 +177,10 @@ class PersistedHalt:
             basis=(
                 data["basis"]
                 if isinstance(data.get("basis"), str)
-                and data["basis"] in TARGET_CLOCK_FAILURE_BASES
+                and (
+                    data["basis"] == PERSISTED_STOP_BASIS
+                    or data["basis"] in TARGET_CLOCK_FAILURE_BASES
+                )
                 else None
             ),
         )
@@ -185,14 +190,13 @@ class PersistedHalt:
         `CoexistenceGuard.seed_halted()` - honestly labelled as a durable
         memory (`PERSISTED_BASIS`), never as a fresh live sample."""
         unknown = self.basis in TARGET_CLOCK_FAILURE_BASES
+        basis = self.basis if self.basis == PERSISTED_STOP_BASIS else PERSISTED_BASIS
+        if unknown:
+            basis = f"{PERSISTED_UNKNOWN_BASIS}:{self.basis}"
         return PresenceSnapshot(
             state=PresenceState.UNKNOWN if unknown else PresenceState.HUMAN_ACTIVE,
             confidence=Confidence.LOW if unknown else Confidence.HIGH,
-            basis=(
-                f"{PERSISTED_UNKNOWN_BASIS}:{self.basis}"
-                if unknown
-                else PERSISTED_BASIS
-            ),
+            basis=basis,
             last_human_input_ago_ms=self.last_human_input_ago_ms,
             margin_ms=self.margin_ms,
             guard_ms=self.guard_ms,
@@ -229,9 +233,20 @@ def record_halt(
     (created here) - a halt that silently failed to persist is exactly the
     defect this module exists to close.
     """
+    if snapshot.basis == PERSISTED_STOP_BASIS:
+        # Reporting an existing Stop is not a new operator action. The guard
+        # remains latched even if the operator has since cleared the file.
+        return
     state_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(state_dir, _PRIVATE_DIR_MODE)
     basis = snapshot.basis.removeprefix(PERSISTED_UNKNOWN_BASIS + ":")
+    if basis == "overlay_cancel":
+        basis = PERSISTED_STOP_BASIS
+    elif (
+        snapshot.state is not PresenceState.UNKNOWN
+        or basis not in TARGET_CLOCK_FAILURE_BASES
+    ):
+        basis = None
     record = PersistedHalt(
         platform=platform,
         detected_at=time.time(),
@@ -240,18 +255,27 @@ def record_halt(
         margin_ms=snapshot.margin_ms,
         guard_ms=snapshot.guard_ms,
         guard_measured=snapshot.guard_measured,
-        basis=(
-            basis
-            if snapshot.state is PresenceState.UNKNOWN
-            and basis in TARGET_CLOCK_FAILURE_BASES
-            else None
-        ),
+        basis=basis,
     )
     path = _path_for(platform, state_dir)
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp-{os.getpid()}")
-    tmp_path.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
-    os.chmod(tmp_path, _PRIVATE_FILE_MODE)
-    os.replace(tmp_path, path)  # atomic on the same filesystem
+    # A concurrent activity sample may replace the last observation. Keep
+    # an explicit operator cancellation independently until explicit resume.
+    stop_path = path.with_suffix(".stop")
+    writes = [(path, record)]
+    if basis == PERSISTED_STOP_BASIS:
+        writes.insert(0, (stop_path, record))
+    elif not stop_path.exists():
+        previous = load_halt(platform, state_dir=state_dir)
+        if previous and previous.basis == PERSISTED_STOP_BASIS:
+            writes.insert(0, (stop_path, previous))
+    for destination, observation in writes:
+        fd, name = tempfile.mkstemp(dir=state_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+                json.dump(observation.to_dict(), tmp, indent=2)
+            os.replace(name, destination)
+        finally:
+            Path(name).unlink(missing_ok=True)
     logger.warning(
         "coexistence: durable halt record written for backend %r (%s) - a "
         "safety halt is retained; every future session for this backend "
@@ -276,11 +300,17 @@ def load_halt(
     the human still has to look and explicitly clear it either way.
     """
     path = _path_for(platform, state_dir)
+    stop_path = path.with_suffix(".stop")
+    if stop_path.exists():
+        path = stop_path
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return PersistedHalt.from_dict(data)
+        record = PersistedHalt.from_dict(data)
+        if path == stop_path or record.reason == OVERLAY_CANCEL_REASON:
+            return replace(record, basis=PERSISTED_STOP_BASIS)
+        return record
     except (OSError, ValueError, KeyError, TypeError) as exc:
         logger.error(
             "coexistence: durable halt record for backend %r at %s is "
@@ -295,6 +325,7 @@ def load_halt(
             platform=platform,
             detected_at=0.0,
             reason=f"corrupt halt record at {path} - treated as latched for safety: {exc}",
+            basis=PERSISTED_STOP_BASIS if path == stop_path else None,
             last_human_input_ago_ms=None,
             margin_ms=None,
             guard_ms=0.0,
@@ -312,9 +343,15 @@ def clear_halt(platform: str, *, state_dir: Path = DEFAULT_STATE_DIR) -> bool:
     Returns whether a record existed and was removed.
     """
     path = _path_for(platform, state_dir)
-    if not path.exists():
+    existed = False
+    for target in (path, path.with_suffix(".stop")):
+        try:
+            target.unlink()
+            existed = True
+        except FileNotFoundError:
+            pass
+    if not existed:
         return False
-    path.unlink()
     logger.warning(
         "coexistence: durable halt record for backend %r explicitly cleared "
         "- future sessions may drive again",
@@ -329,7 +366,9 @@ def list_halted_platforms(*, state_dir: Path = DEFAULT_STATE_DIR) -> list[str]:
     state to a human."""
     if not state_dir.exists():
         return []
-    return sorted(p.stem for p in state_dir.glob("*.json"))
+    return sorted(
+        {p.stem for p in state_dir.iterdir() if p.suffix in {".json", ".stop"}}
+    )
 
 
 def make_durable_halt_poll(
@@ -346,34 +385,11 @@ def make_durable_halt_poll(
     after that point succeeded, exactly the defect this closes (see the
     module docstring above for the real evaluation evidence).
 
-    The fix is to poll on every `before_event()` call, not just at
-    construction - but `load_halt()` does a full file read + JSON parse,
-    which is not something to pay on every elementary injected event
-    (`docs/designs/coexistence.md` \u00a75's per-sample cost budget: this
-    mechanism already does an in-process idle read on that same hot path,
-    and is sized in microseconds, not milliseconds). This closure keeps the
-    common case - no halt has ever been recorded for this platform - down
-    to exactly one `Path.stat()` syscall: `FileNotFoundError` short-circuits
-    before any read or parse happens. The heavier `load_halt()` path runs at
-    most ONCE per guard's lifetime: the moment it does run, the caller is
-    expected to call `CoexistenceGuard.seed_halted()` (additive-only, never
-    a clear), which flips `_halted` to `True` permanently - `before_event()`
-    stops calling this poll at all once halted (see its own docstring), so
-    there is nothing left to poll for the rest of that guard's life either
-    way.
-
-    Returns `None` when there is nothing to report (no record, or the
-    caller should keep going) - never raises for the common "no file" case,
-    since that is not a failure, it is the ordinary state of a machine
-    nobody has been detected on.
+    Poll the retained Stop and the last observed halt so a newly mounted
+    guard sees cancellation even if an older process replaced its observation.
     """
 
     def _poll() -> PresenceSnapshot | None:
-        path = _path_for(platform, state_dir)
-        try:
-            path.stat()
-        except FileNotFoundError:
-            return None
         persisted = load_halt(platform, state_dir=state_dir)
         return persisted.to_snapshot() if persisted is not None else None
 
