@@ -1513,3 +1513,89 @@ async def test_desktop_chat_edge_resume(monkeypatch, outcome):
         await mounted()
         agent._ledger.stop()
         tool._ledger.stop()
+
+
+@run_async
+@pytest.mark.parametrize(
+    "answer", ["go ahead", "no", "cancel", "stop", "other connection"]
+)
+async def test_codex_edge_reply_belongs_to_live_request(monkeypatch, answer):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from amplifier_module_tool_computer_use.halt_state import PersistedHalt
+
+    tool, agent, target = remote_rig()
+    target.name = tool._backend.presence_platform = "macos"
+    tool._backend.handshake["capabilities"] = ["edge_media_fixture"]
+    key = cu._halt_key(tool._backend)
+    record = PersistedHalt(
+        key,
+        100,
+        "halted: a human at this machine produced input 1ms ago",
+        1,
+        500,
+        10,
+        True,
+    )
+    monkeypatch.setattr(cu, "load_halt", {key: record}.get)
+    guard = Mock()
+    guard.check_sponsored_halt.side_effect = cu.HaltedError(record.to_snapshot())
+    tool._coexistence_guard = guard
+    dispatch = Mock(return_value=True)
+    monkeypatch.setattr(tool._backend, "edge_media_step", dispatch)
+    controller = cu.EpisodeController(tool)
+    handlers, forms = {}, []
+    session = Mock()
+    request = SimpleNamespace(session=session)
+    server = Mock()
+    server.tool.side_effect = lambda: lambda f: handlers.setdefault(f.__name__, f)
+    server.get_context.return_value = SimpleNamespace(
+        request_context=request, request_id=17
+    )
+
+    async def form(**kw):
+        forms.append(kw)
+        if answer == "stop":
+            await handlers["stop_edge_test"]()
+        return SimpleNamespace(
+            action="cancel" if answer == "cancel" else "accept",
+            content={"answer": "go ahead" if answer == "stop" else answer},
+        )
+
+    session.elicit_form = form
+    try:
+        identity = tool.begin_episode()["identity"]
+        async with controller.codex_edge_tools(
+            identity["generation"], server=server, session=session
+        ):
+            if answer == "other connection":
+                request.session = object()
+            step = handlers["edge_media_step"]
+            if answer == "go ahead":
+                assert await step("mute") == {"dispatched": True}
+                dispatch.assert_called_once_with(identity, "mute")
+            else:
+                with pytest.raises((PermissionError, cu.BackendError)):
+                    await step("mute")
+                dispatch.assert_not_called()
+            if answer != "other connection":
+                assert len(forms) == 1
+                assert forms[0]["related_request_id"] == 17
+                assert tool._backend.user_host in forms[0]["message"]
+            else:
+                assert not forms
+            with pytest.raises(cu.BackendError):
+                async with controller.codex_edge_tools(
+                    identity["generation"], server=server, session=Mock()
+                ):
+                    pytest.fail("a second chat adopted the same test")
+        request.session = session
+        count = dispatch.call_count
+        with pytest.raises(PermissionError, match="connection is closed"):
+            await step("mute")
+        assert dispatch.call_count == count
+    finally:
+        tool.end_episode()
+        agent._ledger.stop()
+        tool._ledger.stop()

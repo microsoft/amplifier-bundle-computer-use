@@ -36,7 +36,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -2243,19 +2243,19 @@ class ComputerTool:
             return None
         return (binding.backend, identity["generation"], record)
 
-    async def _edge_activity_consent(self, binding, identity):
+    async def _edge_activity_consent(self, binding, identity, ask):
         guard = binding.coexistence_guard
         try:
             guard.check_sponsored_halt()
         except HaltedError as exc:
-            if not self._has_edge_fixture() or self._edge_resume_approval is None:
+            if not self._has_edge_fixture() or ask is None:
                 raise
             scope = self._edge_activity_scope(binding, identity, exc.snapshot)
             if scope is None:
                 raise
             async with self._edge_resume_lock:
                 if self._edge_resume_scope != scope:
-                    if not await self._edge_resume_approval(binding.backend.user_host):
+                    if not await ask(binding.backend.user_host):
                         raise PermissionError(
                             "The Edge test window is still paused."
                         ) from exc
@@ -2272,6 +2272,9 @@ class ComputerTool:
 
     async def remote_edge_media_step(self, control):
         """Dispatch a bounded step to the fixture owned by the target's launcher."""
+        return await self._remote_edge_media_step(control, self._edge_resume_approval)
+
+    async def _remote_edge_media_step(self, control, ask):
         from .edge_media import MEDIA_CONTROLS
 
         if not isinstance(control, str) or control not in MEDIA_CONTROLS:
@@ -2288,7 +2291,7 @@ class ComputerTool:
             or binding.coexistence_guard is None
         ):
             raise BackendError("no sponsored remote Mac fixture")
-        activity_scope = await self._edge_activity_consent(binding, identity)
+        activity_scope = await self._edge_activity_consent(binding, identity, ask)
         binding.coexistence_guard.pause.check()
         await asyncio.to_thread(self._ensure_announced)
         binding = self._disclosed_binding(binding)
@@ -6078,6 +6081,7 @@ class EpisodeController:
 
     def __init__(self, computer):
         self.computer = computer
+        self._codex_generation = None
 
     async def begin(self) -> dict:
         if not self.computer._episode_enabled:
@@ -6090,6 +6094,31 @@ class EpisodeController:
             }
         await asyncio.to_thread(self.computer._ensure_announced)
         return await asyncio.to_thread(self.computer.begin_episode, explicit=True)
+
+    @asynccontextmanager
+    async def codex_edge_tools(self, generation, *, server, session):
+        """Attach tools to a host-paired Codex session for this live test only."""
+        from .codex_edge import register_tools
+
+        self._identity(generation)
+        if not self.computer._has_edge_fixture():
+            raise BackendError("No writable Mac Edge fixture is connected.")
+        if self._codex_generation == generation:
+            raise BackendError("This Edge test already has a paired chat.")
+        disconnected = asyncio.Event()
+        register_tools(self, generation, server, session, disconnected=disconnected)
+        self._codex_generation = generation
+        try:
+            yield
+        finally:
+            disconnected.set()
+            # The paired host owns the transport lifetime. A disconnect closes
+            # this generation even when the model never called stop_edge_test.
+            if (
+                self.computer._episode_identity
+                and self.computer._episode_identity["generation"] == generation
+            ):
+                await self.end(generation, interrupted=True)
 
     def _identity(self, generation):
         identity = self.computer._episode_identity

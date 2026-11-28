@@ -77,3 +77,31 @@ ask to resume the test window. An Allow response applies to that observation
 and the current test episode. A changed record, an explicit Stop, or an ended
 episode prevents further input under that decision. General desktop input
 continues to observe the saved pause.
+
+A Codex host can register the two scoped MCP tools for an existing episode:
+
+```python
+async with controller.codex_edge_tools(generation, server=server, session=paired_session):
+    await connection.wait_closed()
+```
+
+The host supplies the private server and its authenticated Codex session before
+tool discovery and keeps the episode heartbeat active. A saved activity pause
+opens a form in that chat. Entering `go ahead` resumes the current test once the
+Mac is idle. Stop and disconnect end the episode. This registration requires
+an embedding host and does not change Codex's global tool configuration.
+
+The disposable-macOS check in `release_checks/visible_edge_zoom.cjs` exercises
+native Command+= to 200%, then Command+0 to reset. It uses a private browser
+connection and per-tab zoom scope. A second window at the same origin detects
+unintended input or shared zoom changes. The default accessibility launcher
+does not supply that browser connection.
+
+For an app-server chat client, create one `CodexEdgeReplies` for the paired
+thread, MCP server and target. Call `requested(id, params)` when that connection
+receives `mcpServer/elicitation/request`. In the composer's user-submit handler,
+send the response returned by `user_submitted(thread_id, text)` on the same
+connection, if any. Clear the request with `resolved(id)` when it is answered
+elsewhere or cancelled. Call `close()` on Stop, turn end and disconnect.
+The adapter consumes one live reply. Chat history and tool output are never
+inputs to the composer handler.
