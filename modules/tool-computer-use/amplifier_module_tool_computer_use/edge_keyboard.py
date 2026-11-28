@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .edge_media import FixtureUnavailable, UncertainDelivery
+from .edge_media import FixtureBusy, FixtureUnavailable, UncertainDelivery
 
 
 class EdgeKeyboard:
@@ -206,7 +206,7 @@ class EdgeKeyboard:
             "Runtime.evaluate", {"expression": "document.hasFocus()"}, self.session
         )
         if focused["result"].get("value") is not True:
-            raise FixtureUnavailable("The test tab does not have keyboard focus")
+            raise FixtureBusy("The test tab does not have keyboard focus")
         self.pending = control
 
     def press(self, control):

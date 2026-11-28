@@ -49,8 +49,9 @@ episode. An uncertain native acknowledgement retires the fixture binding.
 For the visibility check, start with two fixture tabs in that same window and
 pass the companion tab’s title as `companion_tab_title`. The run supports
 `background_tab` and `restore_tab` only if Edge exposes both original tabs as
-distinct accessibility elements. Browser keyboard zoom is unsupported by this
-receiver. The media harness must report it as unrun.
+distinct accessibility elements. The installed SSH launcher also accepts `zoom_in`, `zoom_reset` and
+`playback_key` in the original tab. A launcher supplying only accessibility
+elements cannot send keyboard input.
 
 A remote media test launcher can serve the same fixture on the regular runner
 transport. In the target process that already owns the disposable Edge browser,
@@ -94,8 +95,8 @@ an embedding host and does not change Codex's global tool configuration.
 The disposable-macOS check in `release_checks/visible_edge_zoom.cjs` exercises
 native Command+= to 200%, then Command+0 to reset. It uses a private browser
 connection and per-tab zoom scope. A second window at the same origin detects
-unintended input or shared zoom changes. The default accessibility launcher
-does not supply that browser connection.
+unintended input or shared zoom changes. The SSH launcher supplies a private browser pipe for its new Edge process. It
+uses a companion tab to limit zoom to the test tab. No debugging port is opened.
 
 For an app-server chat client, create one `CodexEdgeReplies` for the paired
 thread, MCP server and target. Call `requested(id, params)` when that connection
@@ -105,3 +106,11 @@ connection, if any. Clear the request with `resolved(id)` when it is answered
 elsewhere or cancelled. Call `close()` on Stop, turn end and disconnect.
 The adapter consumes one live reply. Chat history and tool output are never
 inputs to the composer handler.
+
+Install the `codex-edge` extra to expose the fixed window through a Codex stdio
+MCP server. Configure `amplifier-codex-edge --thread THREAD --target SSH_URI
+--url LOOPBACK_FIXTURE_URL --state-dir PRIVATE_RUN_DIRECTORY` in the host. The
+run directory is unique to the test. Discovery opens no device. The first
+media command binds the original session and uses the host-supplied thread ID
+and interactive form. Stop, loss of the connection, or a prior launch prevents
+that run directory from opening a second window.

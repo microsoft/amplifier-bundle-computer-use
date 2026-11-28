@@ -162,6 +162,8 @@ class EdgeLauncher:
                     "Edge is still exiting; retaining %s", self.profile
                 )
                 return
+        if self.process is not None and self.process.poll() is not None:
+            self.process.terminate()  # Release the private pipe after a natural exit.
         if self.profile is not None:
             shutil.rmtree(Path(self.profile))
             self.profile = None

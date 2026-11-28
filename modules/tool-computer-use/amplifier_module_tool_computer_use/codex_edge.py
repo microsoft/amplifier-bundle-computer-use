@@ -76,6 +76,33 @@ class CodexEdgeReplies:
         }
 
 
+async def ask_to_resume(session, request_id, target):
+    reply = await asyncio.wait_for(
+        session.elicit_form(
+            message=_resume_message(target),
+            requestedSchema={
+                "type": "object",
+                "properties": {
+                    "answer": {
+                        "type": "string",
+                        "title": "Type go ahead to resume",
+                    }
+                },
+                "required": ["answer"],
+            },
+            related_request_id=request_id,
+        ),
+        timeout=300,
+    )
+    return (
+        reply.action == "accept"
+        and isinstance(reply.content, dict)
+        and set(reply.content) == {"answer"}
+        and isinstance(reply.content["answer"], str)
+        and reply.content["answer"].strip().casefold() == "go ahead"
+    )
+
+
 def register_tools(controller, generation, server, session, *, disconnected):
     if session is None or not callable(getattr(session, "elicit_form", None)):
         raise ValueError("A paired MCP session with form support is required.")
@@ -98,30 +125,7 @@ def register_tools(controller, generation, server, session, *, disconnected):
             )
 
         async def ask(target):
-            reply = await asyncio.wait_for(
-                session.elicit_form(
-                    message=_resume_message(target),
-                    requestedSchema={
-                        "type": "object",
-                        "properties": {
-                            "answer": {
-                                "type": "string",
-                                "title": "Type go ahead to resume",
-                            }
-                        },
-                        "required": ["answer"],
-                    },
-                    related_request_id=request_id,
-                ),
-                timeout=300,
-            )
-            return (
-                reply.action == "accept"
-                and isinstance(reply.content, dict)
-                and set(reply.content) == {"answer"}
-                and isinstance(reply.content["answer"], str)
-                and reply.content["answer"].strip().casefold() == "go ahead"
-            )
+            return await ask_to_resume(session, request_id, target)
 
         with controller.bind(generation):
             await controller.computer._remote_edge_media_step(control, ask)

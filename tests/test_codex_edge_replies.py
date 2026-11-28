@@ -1,3 +1,4 @@
+import pytest
 from amplifier_module_tool_computer_use.codex_edge import (
     CodexEdgeReplies,
     _resume_message,
@@ -40,3 +41,32 @@ def test_only_a_live_user_reply_in_the_paired_chat_resolves_the_prompt():
     assert stopped.user_submitted("thread", "Stop") is None
     assert stopped.user_submitted("thread", "go ahead") is None
     assert not stopped.requested(8, form)
+
+
+@pytest.mark.asyncio
+async def test_stdio_pair_rejects_other_threads_and_stop_survives_reconnect(tmp_path):
+    from types import SimpleNamespace
+
+    from amplifier_module_tool_computer_use.codex_edge_server import EdgeChat
+
+    tmp_path.chmod(0o700)
+
+    def chat():
+        return EdgeChat("ssh://user@mac", "http://localhost/fixture", "one", tmp_path)
+
+    pair = chat()
+    meta = SimpleNamespace(threadId="two")
+    req = SimpleNamespace(meta=meta, session=object())
+    ctx = SimpleNamespace(request_context=req)
+    with pytest.raises(PermissionError):
+        await pair.step(ctx, "mute")
+    assert not list(tmp_path.iterdir())
+    meta.threadId = "one"
+    with pytest.raises(ValueError):
+        await pair.step(ctx, "unknown")
+    req.session = object()
+    with pytest.raises(PermissionError):
+        pair.request(ctx)
+    await pair.stop()
+    with pytest.raises(PermissionError, match="stopped"):
+        await chat().step(ctx, "mute")

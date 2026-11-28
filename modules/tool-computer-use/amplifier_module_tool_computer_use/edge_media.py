@@ -17,6 +17,10 @@ class FixtureUnavailable(RuntimeError):
     """The check cannot proceed on this binding. Acquire no replacement."""
 
 
+class FixtureBusy(Exception):
+    """A focus change prevented dispatch. Retry after the original tab is idle."""
+
+
 class DocumentNotReady(FixtureUnavailable):
     """The original window has not exposed the test document yet."""
 
@@ -93,6 +97,9 @@ class EdgeMediaRun:
             self._fixture.press(recipient)
             self._quiet_since = None
             return True
+        except FixtureBusy:
+            self._quiet_since = None
+            return False
         except Exception:
             self._retired = True
             raise
@@ -271,8 +278,10 @@ class MacEdgeFixture:
             return self._recipient(element, "AXPress")
         if control in KEYBOARD_CONTROLS:
             keyboard = getattr(self._process, "keyboard", None)
-            if keyboard is None or not self.foreground():
+            if keyboard is None:
                 raise FixtureUnavailable("The test window has no keyboard connection")
+            if not self.foreground():
+                raise FixtureBusy("The test window lost focus")
             keyboard.prepare(control)
             return keyboard, control
         spec = self._controls.get(control)

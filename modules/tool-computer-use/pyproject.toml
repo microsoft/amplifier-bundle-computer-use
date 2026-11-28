@@ -15,10 +15,14 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.optional-dependencies]
+codex-edge = ["mcp>=1.26,<2"]
+
 [project.entry-points."amplifier.modules"]
 tool-computer-use = "amplifier_module_tool_computer_use:mount"
 
 [project.scripts]
+amplifier-codex-edge = "amplifier_module_tool_computer_use.codex_edge_server:main"
 # The escape hatch for a durable coexistence halt (see halt_state.py /
 # resume_cli.py), reachable from an INSTALLED WHEEL with no repo checkout -
 # `scripts/resume_after_halt.py` only works from a full git checkout, which a
