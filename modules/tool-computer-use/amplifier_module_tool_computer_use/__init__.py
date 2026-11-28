@@ -2151,6 +2151,51 @@ class ComputerTool:
             # by actual calls. Hosts call the capability's heartbeat explicitly.
             return result
 
+    def bind_edge_media_fixture(
+        self, process, profile, url, *, companion_tab_title=None
+    ):
+        """Bind native media controls for a local, already sponsored test launcher."""
+        from .edge_media import EdgeMediaRun, FixtureUnavailable, MacEdgeFixture
+
+        binding = self._binding
+        episode = self._episode
+        identity = self._episode_identity
+        if (
+            not self._episode_enabled
+            or episode is None
+            or identity is None
+            or binding.backend.name != "macos"
+            or binding.is_remote
+            or self._observed_control is not None
+            or binding.coexistence_guard is None
+            or binding.coexistence_guard.operator_presence_override is not None
+        ):
+            raise FixtureUnavailable("fixture requires a local guarded Mac episode")
+
+        def check_binding():
+            if (
+                binding is not self._binding
+                or not binding.announced
+                or binding.announce_refused is not None
+                or binding.read_only
+                or binding.gate_writes
+                or self._cleanup_started
+                or self._episode_fenced_status is not None
+                or self._episode is not episode
+                or self._episode_identity != identity
+                or self._mouse_pending
+                or (binding.ledger is not None and binding.ledger.held_tokens)
+            ):
+                raise FixtureUnavailable("fixture does not have an admitted write")
+            binding.coexistence_guard.check_sponsored_halt()
+            binding.coexistence_guard.pause.check()
+
+        check_binding()
+        fixture = MacEdgeFixture(process, profile, url, binding.backend)
+        if companion_tab_title is not None:
+            fixture.bind_companion_tab(companion_tab_title)
+        return EdgeMediaRun(episode, identity, check_binding, fixture)
+
     def episode_status(self) -> dict:
         if self._episode is None:
             return {"state": "idle", "release_confirmed": False, "workers": 0}

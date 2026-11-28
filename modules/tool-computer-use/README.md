@@ -30,3 +30,24 @@ transport remain local mechanisms. Fresh, bounded qualification is checked throu
 `tests/fixtures/neutral-qualification.json` and its expected package bindings.
 Retained historical evidence does not qualify neutral v1; expired or mismatched
 current evidence fails the release consumer.
+
+### macOS Edge media test fixtures
+
+The local test launcher can use the module's `edge-media` extra and call
+`ComputerTool.bind_edge_media_fixture(process, profile, url)` in an already
+active, disclosed control episode. Supply the launcher’s original Edge
+`Popen`, private test profile directory, and exact loopback fixture URL. Bind
+once while the dedicated browser has a single window. The returned run accepts
+`press("mute")`, `press("unmute")`, `press("play")`, `press("pause")`,
+`press("fullscreen")`, `press("exit_fullscreen")`, `press("volume_up")` and
+`press("volume_down")` when Edge exposes the corresponding native control.
+
+Each step waits up to 60 seconds for five seconds of quiet with the original
+window in front. Activity postpones the step. The launcher retains responsibility
+for the episode heartbeat and checking the resulting media state. Stop closes the
+episode. An uncertain native acknowledgement retires the fixture binding.
+For the visibility check, start with two fixture tabs in that same window and
+pass the companion tab’s title as `companion_tab_title`. The run supports
+`background_tab` and `restore_tab` only if Edge exposes both original tabs as
+distinct accessibility elements. Browser keyboard zoom is unsupported by this
+receiver. The media harness must report it as unrun.

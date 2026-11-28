@@ -336,17 +336,21 @@ class CoexistenceGuard:
         self.binding.release()
 
     # -- start permission (D5, \u00a77.6) - governs BEGINNING to drive only ------
+    def check_sponsored_halt(self) -> None:
+        """Observe sticky halts during a read-only wait for fixture input."""
+        self._poll_durable_halt()
+        if self._halted:
+            assert self._halt_snapshot is not None
+            self.release_all("halted")
+            raise HaltedError(self._halt_snapshot)
+
     def check_start_permission(self) -> None:
         """Call once, before the first write of a session. Raises
         `HaltedError` if a human is already detected AND `drive_anyway` is
         False. This is the ONLY method `drive_anyway` affects - it never
         reaches `before_event()`'s halt check. The separate finite operator
         policy (\u00a76.0a) applies to START and continuing live classifications."""
-        self._poll_durable_halt()
-        if self._halted:
-            assert self._halt_snapshot is not None
-            self.release_all("halted")
-            raise HaltedError(self._halt_snapshot)
+        self.check_sponsored_halt()
         overridden = self._presence_override_active()
         if self.presence.state is PresenceState.HUMAN_ACTIVE and not (
             self.drive_anyway or overridden
