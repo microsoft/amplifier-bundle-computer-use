@@ -2198,6 +2198,10 @@ class ComputerTool:
 
     async def remote_edge_media_step(self, control):
         """Dispatch a bounded step to the fixture owned by the target's launcher."""
+        from .edge_media import MEDIA_CONTROLS
+
+        if not isinstance(control, str) or control not in MEDIA_CONTROLS:
+            raise BackendError("unsupported window-bound Edge control")
         binding = self._binding
         identity = self._episode_identity
         if (
@@ -2210,6 +2214,8 @@ class ComputerTool:
             or binding.coexistence_guard is None
         ):
             raise BackendError("no sponsored remote Mac fixture")
+        binding.coexistence_guard.check_sponsored_halt()
+        binding.coexistence_guard.pause.check()
         await asyncio.to_thread(self._ensure_announced)
         binding = self._disclosed_binding(binding)
         approval = await self._approve_write(

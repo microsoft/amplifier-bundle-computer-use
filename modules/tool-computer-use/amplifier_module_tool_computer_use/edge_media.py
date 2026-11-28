@@ -17,6 +17,10 @@ class FixtureUnavailable(RuntimeError):
     """The check cannot proceed on this binding. Acquire no replacement."""
 
 
+class DocumentNotReady(FixtureUnavailable):
+    """The original window has not exposed the test document yet."""
+
+
 class UncertainDelivery(FixtureUnavailable):
     """An action may have landed. Inspect the media before another attempt."""
 
@@ -121,9 +125,10 @@ class MacEdgeFixture:
         "volume_down": ("AXSlider", {"volume"}, "AXDecrement"),
     }
 
-    def __init__(self, process, profile, url, backend):
-        import ApplicationServices as ax
+    def __init__(self, process, profile, url, backend, *, expected_window=None):
         from AppKit import NSRunningApplication
+
+        from . import macos_accessibility as ax
 
         # Require the Popen for the dedicated Edge launched by the fixture.
         # The launcher owns this temporary profile and the local URL.
@@ -154,14 +159,18 @@ class MacEdgeFixture:
         if len(windows) != 1:
             raise FixtureUnavailable("expected one initial fixture window")
         self._window = windows[0]
+        if expected_window is not None and self._window != expected_window:
+            raise FixtureUnavailable("the original Edge window changed")
         documents = [
             node
             for node in self._walk(self._window)
             if self._attr(node, "AXRole") == "AXWebArea"
             and self._document_url(node) == url
         ]
-        if len(documents) != 1:
-            raise FixtureUnavailable("could not identify the original fixture document")
+        if len(documents) > 1:
+            raise FixtureUnavailable("ambiguous fixture documents")
+        if not documents:
+            raise DocumentNotReady("could not identify the original fixture document")
         self._document = documents[0]
 
         self._tabs = None

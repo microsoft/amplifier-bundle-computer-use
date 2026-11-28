@@ -219,6 +219,7 @@ class RemoteAgent:
         # Set only by the target-side fixture launcher which owns the Edge
         # process. Wire requests cannot choose a PID, window, URL, or profile.
         self._edge_fixture = None
+        self._edge_launch_generation = None
         self._edge_media_launcher = edge_media_launcher
         self._edge_media_only = edge_media_launcher is not None
 
@@ -524,6 +525,8 @@ class RemoteAgent:
         except BackendError as exc:
             logger.warning("handshake: list_monitors unavailable: %s", exc)
         capabilities = ["capture_scaled", "held_ledger", "audit", "read_only"]
+        if self._edge_media_only:
+            capabilities.append("edge_media_fixture")
         return {
             "protocol": PROTOCOL_VERSION,
             "agent_sha256": _content_hash(),
@@ -762,6 +765,7 @@ class RemoteAgent:
         check_binding,
         *,
         companion_tab_title=None,
+        window=None,
     ):
         """Enroll the launcher's own Edge in one already sponsored Mac episode."""
         from .edge_media import EdgeMediaRun, FixtureUnavailable, MacEdgeFixture
@@ -799,7 +803,8 @@ class RemoteAgent:
 
         with episode.admit(generation):
             eligible()
-            window = MacEdgeFixture(process, profile, url, self.backend)
+            if window is None:
+                window = MacEdgeFixture(process, profile, url, self.backend)
             if companion_tab_title is not None:
                 window.bind_companion_tab(companion_tab_title)
             run = EdgeMediaRun(episode, generation, eligible, window)
@@ -821,8 +826,26 @@ class RemoteAgent:
         if self._edge_fixture is None and self._edge_media_launcher is not None:
             # This is a target-side callback supplied by the test launcher, not
             # request data. Consume it once, including on failure or reconnect.
+            generation = args["_episode"]
+            if self._edge_launch_generation is None:
+                self._edge_launch_generation = dict(generation)
+            if (
+                self._edge_launch_generation != generation
+                or not self._episode.status(generation)["admission_open"]
+                or self._announce_cancelled
+                or self._announce_paused
+                or self._disconnected.is_set()
+                or self._mouse_pending
+                or self._ledger.held_tokens
+            ):
+                raise EpisodeError("fixture launch interrupted")
             launcher, self._edge_media_launcher = self._edge_media_launcher, None
-            self.bind_edge_media_fixture(args["_episode"], **launcher())
+            registration = launcher()
+            if registration is None:
+                # No input was sent. Only the original launcher and episode may poll.
+                self._edge_media_launcher = launcher
+                return {"dispatched": False}
+            self.bind_edge_media_fixture(args["_episode"], **registration)
         entry = self._edge_fixture
         if entry is None or entry[0] != args["_episode"] or entry[1] is None:
             raise EpisodeError("no matching target-owned Edge fixture")
@@ -1245,6 +1268,7 @@ def main(
         help="'true' (default, safe) or 'false' - agent-side enforcement, "
         "defence in depth alongside the controller's own gate (\u00a710.4)",
     )
+    parser.add_argument("--edge-media-url", help="dedicated loopback media test page")
     args = parser.parse_args(argv)
 
     # Best-effort hygiene for whatever a hard-killed predecessor left behind -
@@ -1285,6 +1309,15 @@ def main(
         logger.error("no backend available: %s", exc)
         return 1
 
+    managed = None
+    if args.edge_media_url is not None:
+        from .edge_launcher import EdgeLauncher
+
+        if backend.name != "macos" or edge_media_launcher is not None:
+            parser.error("Edge media mode requires the Mac target runner")
+        managed = EdgeLauncher(args.edge_media_url, backend)
+        edge_media_launcher = managed
+
     agent = RemoteAgent(
         backend,
         deadman_seconds=args.deadman_seconds,
@@ -1300,6 +1333,9 @@ def main(
         logger.error("agent loop crashed:\n%s", traceback.format_exc())
         agent._ledger.stop()
         return 1
+    finally:
+        if managed is not None:
+            managed.close()
     return 0
 
 

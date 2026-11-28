@@ -203,6 +203,12 @@ def _build_ssh_transport(
 
     ssh_path = str(config.get("ssh_path", "ssh"))
 
+    edge_url = config.get("edge_media_url")
+    if edge_url is not None:
+        from .edge_launcher import fixture_url
+
+        edge_url = fixture_url(edge_url)
+
     def _factory() -> SshTransport:
         return SshTransport(
             host,
@@ -212,13 +218,16 @@ def _build_ssh_transport(
             read_only=bool(config.get("read_only", True)),
             with_pillow=bool(config.get("with_pillow", True)),
             port=port,
+            edge_media_url=edge_url,
         )
 
     # `port` is part of the sharing key (bug-hunt defect B): two configured
     # targets that differ ONLY by port (e.g. two agents on the same host,
     # one on 22 and one on 2222) are genuinely different destinations and
     # must never be folded into the same shared transport/agent process.
-    return acquire_shared_transport((ssh_path, host, port), _factory)
+    return acquire_shared_transport(
+        (ssh_path, host, port), _factory, edge_media_url=edge_url
+    )
 
 
 def select_backend(

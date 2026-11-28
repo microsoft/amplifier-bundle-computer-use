@@ -1358,7 +1358,11 @@ async def test_remote_media_host_rechecks_stop_after_zero_input_reply(monkeypatc
     tool, agent, target = remote_rig()
     target.name = tool._backend.presence_platform = "macos"
     guard = Mock()
-    guard.check_sponsored_halt.side_effect = [None, PermissionError("operator stopped")]
+    guard.check_sponsored_halt.side_effect = [
+        None,
+        None,
+        PermissionError("operator stopped"),
+    ]
     tool._coexistence_guard = guard
     delivered = []
     monkeypatch.setattr(
@@ -1375,7 +1379,7 @@ async def test_remote_media_host_rechecks_stop_after_zero_input_reply(monkeypatc
         with pytest.raises(PermissionError, match="operator stopped"):
             await tool.remote_edge_media_step("mute")
         assert agent._edge_fixture is not None
-        assert guard.check_sponsored_halt.call_count == 2
+        assert guard.check_sponsored_halt.call_count == 3
         assert delivered == []
     finally:
         tool.end_episode()
