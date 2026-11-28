@@ -75,6 +75,7 @@ from .guard_diagnostics import (
     typing_unit as diagnostic_typing_unit,
 )
 from .halt_state import (
+    OVERLAY_CANCEL_REASON,
     load_halt,
     make_durable_halt_poll,
     record_halt,
@@ -5089,7 +5090,7 @@ def _on_overlay_cancel(guard: CoexistenceGuard, backend_name: str) -> None:
         sample_interval_ms=None,
         latched_until_ms=None,
     )
-    record_halt(backend_name, snap, reason="cancelled via overlay Cancel button")
+    record_halt(backend_name, snap, reason=OVERLAY_CANCEL_REASON)
     logger.warning(
         "coexistence: human clicked Cancel via overlay (backend=%r) - a "
         "durable halt record was written; every write on this backend is "

@@ -35,7 +35,12 @@ from typing import Any
 from .backend import BackendError
 from .exclusion import ExclusionZone
 from .guard_diagnostics import DiagnosticLog, checkpoint
-from .halt_state import PERSISTED_BASIS, PERSISTED_UNKNOWN_BASIS, resolve_resume_command
+from .halt_state import (
+    PERSISTED_BASIS,
+    PERSISTED_STOP_BASIS,
+    PERSISTED_UNKNOWN_BASIS,
+    resolve_resume_command,
+)
 from .pause import DragState, PauseController, PausedError
 from .presence import (
     Confidence,
@@ -162,7 +167,9 @@ class HaltedError(RuntimeError):
                 f"{snapshot.transport_latency_ms:.1f}ms - effective_staleness="
                 f"{snapshot.effective_staleness_ms:.1f}ms, not guard_ms alone)"
             )
-        if snapshot.basis == PERSISTED_BASIS:
+        if snapshot.basis == PERSISTED_STOP_BASIS:
+            super().__init__("Computer control stopped at your request.")
+        elif snapshot.basis == PERSISTED_BASIS:
             # This snapshot was loaded from `halt_state.py`'s durable, on-disk
             # record (`seed_halted()`, called from `_build_coexistence_guard`)
             # - a MEMORY of a human detected in a PRIOR session, not a live
@@ -506,18 +513,17 @@ class CoexistenceGuard:
         halted if a durable, cross-session halt record has appeared since
         this guard was constructed.
 
-        A no-op in three cases, all deliberate: no `durable_halt_poll` was
-        supplied (every caller/test that predates this fix - unchanged
-        behavior); this guard is already halted (nothing further to detect,
-        and it never gets this far again - `before_event()` raises before
-        reaching this call); or the poll itself reports nothing new. Calling
-        `seed_halted()` here is safe by construction - see that method's own
-        docstring for why it can only ever escalate, never clear.
+        A later explicit Stop supersedes an earlier activity observation.
+        Once Stop is latched, later disk writes cannot downgrade it.
         """
-        if self._halted or self.durable_halt_poll is None:
+        if self.durable_halt_poll is None:
+            return
+        if self._halt_snapshot and self._halt_snapshot.basis == PERSISTED_STOP_BASIS:
             return
         persisted = self.durable_halt_poll()
-        if persisted is not None:
+        if persisted is not None and (
+            not self._halted or persisted.basis == PERSISTED_STOP_BASIS
+        ):
             self.seed_halted(persisted)
 
     def after_event(self) -> None:

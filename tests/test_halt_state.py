@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "modules" / "tool-computer-use"))
 
 from amplifier_module_tool_computer_use.halt_state import (
     PERSISTED_BASIS,
+    PERSISTED_STOP_BASIS,
     PersistedHalt,
     clear_halt,
     list_halted_platforms,
@@ -305,13 +306,17 @@ def test_explicit_cancel_survives_subsequent_activity_and_new_guard(tmp_path):
     saved_stop = replace(_snapshot(), basis="overlay_cancel", margin_ms=None)
     record_halt("macos", saved_stop, reason="operator cancelled", state_dir=tmp_path)
     record_halt("macos", _snapshot(), reason="activity", state_dir=tmp_path)
-    assert load_halt("macos", state_dir=tmp_path).reason == "operator cancelled"
+    stopped = load_halt("macos", state_dir=tmp_path)
+    assert stopped.reason == "operator cancelled"
+    assert stopped.to_snapshot().basis == PERSISTED_STOP_BASIS
     (
         tmp_path / "macos.json"
     ).unlink()  # Older worker cleared only its last observation.
     assert make_durable_halt_poll("macos", state_dir=tmp_path)() is not None
     assert list_halted_platforms(state_dir=tmp_path) == ["macos"]
     assert clear_halt("macos", state_dir=tmp_path)
+    assert load_halt("macos", state_dir=tmp_path) is None
+    record_halt("macos", stopped.to_snapshot(), reason="old guard", state_dir=tmp_path)
     assert load_halt("macos", state_dir=tmp_path) is None
 
 
@@ -325,3 +330,11 @@ def test_old_overlay_stop_is_preserved_when_new_worker_records_activity(tmp_path
     path.write_text(json.dumps(previous))
     record_halt("macos", _snapshot(), reason="later activity", state_dir=tmp_path)
     assert load_halt("macos", state_dir=tmp_path).reason == previous["reason"]
+
+
+def test_existing_untyped_stop_marker_is_still_an_explicit_stop(tmp_path):
+    # Earlier versions persisted Stop in its own file with an untyped payload.
+    record_halt("macos", _snapshot(), reason="observation", state_dir=tmp_path)
+    (tmp_path / "macos.json").rename(tmp_path / "macos.stop")
+    snapshot = make_durable_halt_poll("macos", state_dir=tmp_path)()
+    assert snapshot.basis == PERSISTED_STOP_BASIS
