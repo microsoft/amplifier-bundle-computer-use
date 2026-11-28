@@ -287,3 +287,6 @@ class MacEdgeFixture:
         element, action = recipient
         if self._ax.AXUIElementPerformAction(element, action) != 0:
             raise UncertainDelivery("Edge did not acknowledge the media control")
+
+
+MEDIA_CONTROLS = frozenset((*MacEdgeFixture._controls, "background_tab", "restore_tab"))

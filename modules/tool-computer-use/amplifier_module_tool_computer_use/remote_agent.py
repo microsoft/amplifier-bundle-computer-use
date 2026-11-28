@@ -220,6 +220,7 @@ class RemoteAgent:
         # process. Wire requests cannot choose a PID, window, URL, or profile.
         self._edge_fixture = None
         self._edge_media_launcher = edge_media_launcher
+        self._edge_media_only = edge_media_launcher is not None
 
     def _make_indicator(self):
         if self._indicator_factory:
@@ -684,6 +685,17 @@ class RemoteAgent:
                 error_message=f"op {req.op!r} blocked: agent enforces read_only "
                 "(defence in depth - see docs/designs/remote-transport.md \u00a710.4)",
             )
+        if (
+            self._edge_media_only
+            and op_class == "write"
+            and req.op not in {"edge_media_step", "release_all"}
+        ):
+            return Response(
+                id=req.id,
+                ok=False,
+                error_type="BackendError",
+                error_message="this runner only accepts Edge fixture controls",
+            )
         handler = self._HANDLERS.get(req.op)
         if handler is None:
             return Response(
@@ -769,6 +781,7 @@ class RemoteAgent:
             generation = dict(identity)
             if not episode.status(generation)["admission_open"]:
                 raise FixtureUnavailable("the fixture episode is closed")
+            self._edge_media_only = True
             self._edge_fixture = (generation, None)
 
         def eligible():
@@ -795,7 +808,13 @@ class RemoteAgent:
                 self._edge_fixture = (generation, run)
 
     def _op_edge_media_step(self, args):
-        if set(args) != {"_episode", "control"} or not isinstance(args["control"], str):
+        from .edge_media import MEDIA_CONTROLS
+
+        if (
+            set(args) != {"_episode", "control"}
+            or not isinstance(args["control"], str)
+            or args["control"] not in MEDIA_CONTROLS
+        ):
             raise BackendError("expected a named Edge fixture control")
         if not self._require_episode or self._episode is None or self.read_only:
             raise EpisodeError("Edge fixture needs an admitted write episode")

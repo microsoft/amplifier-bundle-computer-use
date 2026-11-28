@@ -133,7 +133,10 @@ def rig(request, monkeypatch):
 
     windows.raw = raw
     agent = SimpleNamespace(
-        backend=windows, read_only=False, _HANDLERS=RemoteAgent._HANDLERS
+        backend=windows,
+        read_only=False,
+        _edge_media_only=False,
+        _HANDLERS=RemoteAgent._HANDLERS,
     )
 
     class Transport:

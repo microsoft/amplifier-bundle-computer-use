@@ -1309,6 +1309,10 @@ def test_remote_edge_runner_addresses_registered_fixture_and_keeps_stop(monkeypa
             return agent._dispatch(Request(2, "edge_media_step", args))
 
         assert not is_retryable("edge_media_step")
+        assert not agent._dispatch(
+            Request(2, "key", {"_episode": identity, "combo": "A"})
+        ).ok
+        assert not step(control="unknown", _episode=identity).ok
         assert not step(control="mute").ok
         assert not step(control="mute", _episode=identity, pid=12).ok
         assert not enrolled
