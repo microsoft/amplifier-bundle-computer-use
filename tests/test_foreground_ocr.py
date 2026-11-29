@@ -312,10 +312,26 @@ def run_coroutine():
         yield runner.run
 
 
-@pytest.mark.parametrize("change", ["none", "native_pixel", "window", "denied"])
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("none", "completed"),
+        ("background", "completed"),
+        ("early_background", "completed"),
+        ("edge", "completed"),
+        ("edge_background", "stale"),
+        ("desktop_target", "stale"),
+        ("native_pixel", "stale"),
+        ("occlusion", "stale"),
+        ("window", "stale"),
+        ("input", "stale"),
+        ("missing", "stale"),
+        ("denied", "denied"),
+    ],
+)
 @pytest.mark.parametrize("operation,count", [("CLICK", 1), ("DOUBLE_CLICK", 2)])
 def test_new_clicks_revalidate_native_pixels_and_window_after_approval(
-    monkeypatch, change, operation, count, run_coroutine
+    monkeypatch, change, expected, operation, count, run_coroutine
 ):
     class Desktop(WindowsFrame):
         window = WindowInfo("1234", "Inventory", rect=(100, 80, 400, 320))
@@ -323,10 +339,12 @@ def test_new_clicks_revalidate_native_pixels_and_window_after_approval(
 
         def capture(self, region=None):
             frames = _FRAME_WINDOWS.get()
-            if frames is not None:
+            if frames is not None and self.window is not None:
                 frames.append((self.window, png(self.native)))
-            # Identical model pixels across checks, even when native detail changes.
-            return super().capture(region)
+            model = super().capture(region)
+            # One native change is too fine to survive model scaling. In the
+            # other cases both captures show the same composited desktop.
+            return model if change == "native_pixel" else png(self.native)
 
     backend = Desktop()
     tool, _ = setup(backend=backend)
@@ -335,7 +353,9 @@ def test_new_clicks_revalidate_native_pixels_and_window_after_approval(
     )
 
     def ocr(argv, **kwargs):
-        row = "5\t1\t1\t1\t20\t20\t40\t20\t95\tOpen" if "6" in argv else ""
+        mode = "3" if change == "desktop_target" else "6"
+        x, width = (299, 1) if change.startswith("edge") else (20, 40)
+        row = f"5\t1\t1\t1\t{x}\t20\t{width}\t20\t95\tOpen" if mode in argv else ""
         return SimpleNamespace(stdout=(header + row).encode())
 
     monkeypatch.setattr("subprocess.run", ocr)
@@ -344,18 +364,34 @@ def test_new_clicks_revalidate_native_pixels_and_window_after_approval(
     assert observed["state"]["text"] == "Open"
     assert "Inventory" not in observed["state"]["text"]
     target = observed["state"]["elements"][0]
-    assert target["rect"] == [120, 100, 40, 20]
+    rect = [120, 100, 40, 20]
+    if change.startswith("edge"):
+        rect = [399, 100, 1, 20]  # center rounds to the exclusive window edge
+    if change == "desktop_target":
+        rect = [20, 20, 40, 20]
+    assert target["rect"] == rect
     (candidate,) = [
         row
         for row in observed["candidates"]
         if row["operation"] == operation and row.get("target") == target["id"]
     ]
 
+    if change == "early_background":
+        backend.native.putpixel((733, 585), (0, 0, 0))
+
     async def approve(_action, _binding):
+        if change in ("background", "edge_background", "desktop_target"):
+            ImageDraw.Draw(backend.native).rectangle((723, 577, 740, 591), fill="black")
+        if change == "occlusion":
+            ImageDraw.Draw(backend.native).rectangle((120, 100, 160, 120), fill="grey")
         if change == "native_pixel":
             backend.native.putpixel((101, 82), (254, 255, 255))
         if change == "window":
             backend.window = replace(backend.window, handle="4321")
+        if change == "input":
+            backend.clock = replace(backend.clock, last_input_ms=99)
+        if change == "missing":
+            backend.window = None
         return change != "denied"
 
     tool._write_approval = approve
@@ -368,9 +404,7 @@ def test_new_clicks_revalidate_native_pixels_and_window_after_approval(
             }
         )
     )
-    assert result.output["status"] == {"none": "completed", "denied": "denied"}.get(
-        change, "stale"
-    )
-    assert backend.calls == (
-        [("click", 140, 110, "left", count)] if change == "none" else []
-    )
+    assert result.output["status"] == expected
+    x, y, w, h = rect
+    click = ("click", round(x + w / 2), round(y + h / 2), "left", count)
+    assert backend.calls == ([click] if expected == "completed" else [])

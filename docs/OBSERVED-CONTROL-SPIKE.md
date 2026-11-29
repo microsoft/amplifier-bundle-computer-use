@@ -28,18 +28,23 @@ label or adding one found only by the sparse pass requires two matching readings
 using single-line and single-word segmentation. The label keeps its original
 screen rectangle. A popup covering the window appears in the crop.
 [Tesseract segmentation and borders](https://tesseract-ocr.github.io/tessdoc/ImproveQuality.html)
-Window titles are context, and text
-verification uses pixels. Selecting a foreground OCR region requires the same
-window, input context, native crop and desktop image at action validation.
+Window titles provide context. Text verification uses pixels. A click inside a
+Windows foreground OCR region requires the same native window handle, title,
+bounds, input context and every pixel of the visible window on the selected
+monitor. This allows the taskbar or another background window to repaint.
+Desktop-wide OCR targets still require the original desktop image. If coordinate
+rounding lands a foreground click outside its native window, both images must match.
 
 Act resolves an owned observation/candidate into the canonical computer action.
 Existing exact-action approval, read-only policy, announcement, presence/halt,
 target binding and coordinate conversion remain authoritative. After approval and
-presence waits, the executor verifies the same target and screen immediately
+presence waits, the executor verifies the same target and its observed pixels immediately
 before input. Observations older than 15 seconds are rejected at initial
 validation. An initially valid proof may survive a longer exact-action approval
 wait only if target identity, authority and pixels still match before input.
 Public observation mutation cannot rewrite stored candidates.
+An observed action rejected during final validation returns the failed check
+in its `detail` field alongside the canonical reason.
 
 Guarded typing checks the screen after the first per-keystroke presence wait,
 before the first character. Later characters retain per-keystroke presence, halt,

@@ -399,7 +399,12 @@ async def test_screen_change_during_approval_stops_before_input(platform):
 
     tool._write_approval = approve
     result = await act(tool)
-    assert result.output["status"] == "stale" and not backend.calls
+    assert result.output == {
+        "status": "stale",
+        "reason": "canonical_computer_StaleObservation",
+        "detail": "Screen changed since selection",
+    }
+    assert not backend.calls
 
 
 @pytest.mark.asyncio

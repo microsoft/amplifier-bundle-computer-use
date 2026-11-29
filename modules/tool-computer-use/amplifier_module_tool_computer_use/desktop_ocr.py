@@ -8,10 +8,18 @@ import io
 import math
 import subprocess
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from PIL import Image
 
 _READ_HEIGHT = 36
+
+
+class WindowIdentity(NamedTuple):
+    handle: str
+    title: str
+    rect: tuple[int, int, int, int]  # native screen-space edges
+    pixels: bytes  # digest of the visible, composited crop
 
 
 @dataclass(frozen=True)
@@ -19,7 +27,7 @@ class WindowView:
     title: str
     rect: tuple[int, int, int, int]  # model-space edges, right and bottom exclusive
     image: Image.Image
-    identity: tuple
+    identity: WindowIdentity
 
 
 def window_view(frames, display):
@@ -44,7 +52,7 @@ def window_view(frames, display):
         min(display.model_width, math.ceil(end_x / display.scale_x)),
         min(display.model_height, math.ceil(end_y / display.scale_y)),
     )
-    identity = (
+    identity = WindowIdentity(
         window.handle,
         window.title,
         window.rect,

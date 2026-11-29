@@ -244,25 +244,34 @@ class ObservedControl:
             # The canonical wait sends no input and has no pixel target.
             return
         clock = proof.get("launcher_clock")
-        if proof.get("foreground_click"):
-            # A native-resolution OCR target also needs the original native pixels
-            # and foreground HWND. Matching a downsampled desktop alone is insufficient.
+        point = proof.get("foreground_point")
+        if point is not None:
             with frame_clock() as samples, capture_foreground_window() as frames:
                 _, digest, _, _ = self.capture(binding)
             view = window_view(frames, binding.display)
             original_clock = saved["launcher_clock"]
             if (
-                digest != saved["digest"]
-                or view is None
-                or view.identity != saved["window_identity"]
-                or original_clock is None
+                original_clock is None
                 or len(samples) != 1
                 or samples[0] is None
                 or not original_clock.same_input_context(samples[0])
             ):
+                raise StaleObservation("Windows input context changed since selection")
+            if view is None or view.identity != saved["window_identity"]:
                 raise StaleObservation(
                     "Observed foreground window changed since selection"
                 )
+            # The exact composited window already covers this click, including
+            # any occlusion. Pixels elsewhere on the desktop can repaint.
+            # At a rounded model-space edge the actual native point may fall
+            # outside that crop. Retain the full-desktop check in that case.
+            left, top, right, bottom = view.identity.rect
+            x, y = point
+            if (
+                not (left <= x < right and top <= y < bottom)
+                and digest != saved["digest"]
+            ):
+                raise StaleObservation("Screen changed since selection")
         elif clock is None:
             if self.capture(binding)[1] != saved["digest"]:
                 raise StaleObservation("Screen changed since selection")
@@ -342,8 +351,13 @@ class ObservedControl:
                 proof = {"owner": self, "saved": saved, "active": True}
                 if operation == "WAIT":
                     proof["wait_only"] = True
-                elif operation in REGION_CLICK_ACTIONS:
-                    proof["foreground_click"] = target.get("source") == "foreground-ocr"
+                elif (
+                    operation in REGION_CLICK_ACTIONS
+                    and target.get("source") == "foreground-ocr"
+                ):
+                    proof["foreground_point"] = binding.display.to_screen(
+                        *canonical["coordinate"]
+                    )
                 if (
                     binding.backend.name == "windows-wsl2"
                     and candidate["id"] == "key:win"
@@ -370,14 +384,14 @@ class ObservedControl:
                     if error.get("type") == "PermissionError"
                     else "unknown"
                 )
-                return ToolResult(
-                    success=True,
-                    output={
-                        "status": status,
-                        "reason": "canonical_computer_"
-                        + error.get("type", "unconfirmed"),
-                    },
-                )
+                output = {
+                    "status": status,
+                    "reason": "canonical_computer_" + error.get("type", "unconfirmed"),
+                }
+                if status == "stale" and error.get("message"):
+                    # Local observation checks report which condition failed.
+                    output["detail"] = error["message"]
+                return ToolResult(success=True, output=output)
             except asyncio.CancelledError:
                 raise
             except StaleObservation as exc:
