@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 from PIL import Image
 
+_READ_HEIGHT = 36
+
 
 @dataclass(frozen=True)
 class WindowView:
@@ -119,7 +121,7 @@ def _corroborate_foreground(png, lines):
     existing = [
         (line, index, w) for line in lines.values() for index, w in enumerate(line)
     ]
-    crops, proposals = [], []
+    crops, proposals, unplaced = [], [], []
     for row in _words(data.getvalue(), 11):
         sparse = _word(row, image.size)
         if sparse is None:
@@ -138,8 +140,14 @@ def _corroborate_foreground(png, lines):
             if (ratio := _overlap(word, old)) > 0
         ]
         if overlaps and (
-            len(overlaps) != 1 or overlaps[0][3] < 0.5 or overlaps[0][2][4] == text
+            len(overlaps) != 1
+            or overlaps[0][3] < 0.5
+            or overlaps[0][2][4] == text
+            or overlaps[0][2][3] - overlaps[0][2][1] > _READ_HEIGHT
         ):
+            continue
+        if not overlaps and word[3] - word[1] > _READ_HEIGHT:
+            unplaced.append(word)
             continue
         # A modest margin keeps outer strokes while leaving full-screen content out.
         crops.append(
@@ -154,7 +162,7 @@ def _corroborate_foreground(png, lines):
         )
         proposals.append((word, overlaps[0][:2] if overlaps else None))
     if not crops:
-        return
+        return unplaced
     confirmations = _isolated_reads(crops, 8)
     for (word, match), reading in zip(proposals, confirmations, strict=True):
         if reading != word[4]:
@@ -164,6 +172,57 @@ def _corroborate_foreground(png, lines):
         else:
             line, index = match
             line[index] = (*line[index][:4], reading)
+    return unplaced
+
+
+def _reread_large_words(png, lines, unplaced):
+    # A layout pass can repeatedly misread the same large glyph. Recognize the
+    # word at a consistent glyph height, independent of the window's margins.
+    targets = [
+        (word, line, i)
+        for line in lines.values()
+        for i, word in enumerate(line)
+        if word[3] - word[1] > _READ_HEIGHT
+    ]
+    targets.extend((word, None, None) for word in unplaced)
+    if not targets:
+        return
+    # Keep auxiliary OCR bounded on canvases filled with oversized lettering.
+    targets.sort(key=lambda target: target[0][3] - target[0][1], reverse=True)
+    targets = targets[:32]
+    crops = []
+    with Image.open(io.BytesIO(png)) as image:
+        for (x, y, right, bottom, _), _, _ in targets:
+            height = bottom - y
+            pad = round(height / 8)
+            box = (
+                max(0, x - pad),
+                max(0, y - pad),
+                min(image.width, right + pad),
+                min(image.height, bottom + pad),
+            )
+            crop = image.crop(box)
+            size = tuple(max(1, round(n * _READ_HEIGHT / height)) for n in crop.size)
+            crops.append(crop.resize(size, Image.Resampling.LANCZOS))
+    disputed = [
+        (target, crop, reading)
+        for target, crop, reading in zip(
+            targets, crops, _isolated_reads(crops, 7), strict=True
+        )
+        if reading is not None and (target[1] is None or reading != target[0][4])
+    ]
+    if not disputed:
+        return
+    confirmations = _isolated_reads([crop for _, crop, _ in disputed], 8)
+    for ((word, line, i), _, reading), confirmation in zip(
+        disputed, confirmations, strict=True
+    ):
+        if reading == confirmation:
+            corrected = (*word[:4], reading)
+            if line is None:
+                lines[("sparse", len(lines))] = [corrected]
+            else:
+                line[i] = corrected
 
 
 def read_regions(png, size, bounds, *, foreground=False):
@@ -177,8 +236,13 @@ def read_regions(png, size, bounds, *, foreground=False):
             lines.setdefault(group, []).append(word)
 
     if foreground:
+        unplaced = []
         try:
-            _corroborate_foreground(png, lines)
+            unplaced = _corroborate_foreground(png, lines)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            _reread_large_words(png, lines, unplaced)
         except (OSError, subprocess.SubprocessError):
             pass  # Keep the original reading if the optional pass is unavailable.
     x0, y0, x1, y1 = bounds

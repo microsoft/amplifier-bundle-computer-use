@@ -21,10 +21,13 @@ On Windows, a stable foreground window also supplies its title and its visible
 rectangle on the selected monitor. The observer reads that portion of the same
 screen capture at native resolution before the full desktop is scaled down.
 Compact windows keep their original pixels. Larger crops are downsampled to a
-maximum edge of 1280 pixels. The observer also looks for sparse text. It adds a
-missing label or corrects a conflicting one when the sparse reading matches an
-independent reading of the same word cropped from those pixels. A popup
-covering the window appears in the crop. [Tesseract segmentation and borders](https://tesseract-ocr.github.io/tessdoc/ImproveQuality.html)
+maximum edge of 1280 pixels. The observer also looks for sparse text and checks
+conflicting or missing labels against their own cropped pixels. Large foreground
+words get an additional read at a consistent glyph height. Changing a large
+label or adding one found only by the sparse pass requires two matching readings,
+using single-line and single-word segmentation. The label keeps its original
+screen rectangle. A popup covering the window appears in the crop.
+[Tesseract segmentation and borders](https://tesseract-ocr.github.io/tessdoc/ImproveQuality.html)
 Window titles are context, and text
 verification uses pixels. Selecting a foreground OCR region requires the same
 window, input context, native crop and desktop image at action validation.

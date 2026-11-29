@@ -194,6 +194,63 @@ def test_inventory_label_requires_corroboration_at_its_own_location(
     assert seen == modes
 
 
+@pytest.mark.parametrize(
+    ("block", "sparse", "line_read", "word_read", "expected"),
+    [
+        ("146", "146", "746", "746", "746"),
+        ("B19", None, "B79", "B79", "B79"),
+        ("146", "146", "146", None, "146"),
+        ("North", "North", "Worth", "North", "North"),
+        ("146", None, "746", "timeout", "146"),
+        ("North", None, None, None, "North"),
+        (None, "B19", "B79", "B79", "B79"),
+        (None, "B19", "B79", "B19", None),
+    ],
+)
+def test_large_labels_require_matching_reads_of_the_same_pixels(
+    monkeypatch, block, sparse, line_read, word_read, expected
+):
+    from amplifier_module_tool_computer_use import desktop_ocr as ocr
+
+    image = Image.new("RGB", (320, 180), "white")
+    ImageDraw.Draw(image).rectangle((108, 68, 126, 87), fill="black")
+
+    def layout(data, mode):
+        label = block if mode == 6 else sparse
+        if label is None:
+            return []
+        scale = 1 if mode == 6 else 2
+        return [
+            {
+                "block_num": "1",
+                "par_num": "1",
+                "line_num": "1",
+                "conf": "96",
+                "left": 100 * scale,
+                "top": 60 * scale,
+                "width": 120 * scale,
+                "height": 60 * scale,
+                "text": label,
+            }
+        ]
+
+    def isolated(crops, mode):
+        (crop,) = crops
+        assert 32 <= crop.height < 60
+        assert crop.convert("L").getextrema() == (0, 255)
+        value = line_read if mode == 7 else word_read
+        if value == "timeout":
+            raise subprocess.TimeoutExpired("tesseract", 5)
+        return [value]
+
+    monkeypatch.setattr(ocr, "_words", layout)
+    monkeypatch.setattr(ocr, "_isolated_reads", isolated)
+    labels = read_regions(png(image), image.size, (10, 20, 170, 110), foreground=True)
+    assert [(r["name"], r["rect"]) for r in labels] == (
+        [(expected, [60, 50, 60, 30])] if expected is not None else []
+    )
+
+
 def test_foreground_spelling_takes_precedence_only_at_the_same_location():
     from amplifier_module_tool_computer_use.desktop_ocr import same_region
 
@@ -202,6 +259,23 @@ def test_foreground_spelling_takes_precedence_only_at_the_same_location():
     adjacent = {"name": "Worth", "rect": [115, 50, 73, 37]}
     assert same_region(old, corrected)
     assert not same_region(old, adjacent)
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="Tesseract unavailable")
+def test_real_ocr_preserves_large_inventory_labels_and_their_locations():
+    image = Image.new("RGB", (450, 360), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=72)
+    labels = [("746", 20), ("146", 120), ("North", 220)]
+    for label, y in labels:
+        draw.text((30, y), label, font=font, fill="black")
+    regions = foreground_regions(
+        WindowView("Inventory", (0, 0, *image.size), image, ())
+    )
+    for label, y in labels:
+        (region,) = [r for r in regions if r["name"] == label]
+        left, top, w, h = region["rect"]
+        assert left < 55 < left + w and top < y + 45 < top + h
 
 
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="Tesseract unavailable")
