@@ -53,6 +53,16 @@ class TargetObservation:
     def idle_ms(self) -> float:
         return float(self.now_ms - self.last_input_ms)
 
+    def same_input_context(self, newer: TargetObservation) -> bool:
+        """Same Windows boot, logon, foreground HWND and last input across two reads."""
+        return (
+            self.foreground not in (None, "0")
+            and self.foreground == newer.foreground
+            and self.epoch == newer.epoch
+            and self.last_input_ms == newer.last_input_ms
+            and self.now_ms <= newer.now_ms
+        )
+
     def to_dict(self) -> dict[str, Any]:
         out = {
             "version": 1,
@@ -150,6 +160,22 @@ class TargetClockExchange:
 CURRENT_TARGET_CLOCK: ContextVar[TargetClockExchange | None] = ContextVar(
     "computer_target_clock", default=None
 )
+
+# An observed screenshot can collect the Windows input context from that same
+# capture. Ordinary screenshots and other backends need no extra sampling.
+FRAME_CLOCK: ContextVar[list[TargetObservation | None] | None] = ContextVar(
+    "computer_frame_clock", default=None
+)
+
+
+@contextmanager
+def frame_clock():
+    samples: list[TargetObservation | None] = []
+    token = FRAME_CLOCK.set(samples)
+    try:
+        yield samples
+    finally:
+        FRAME_CLOCK.reset(token)
 
 
 @contextmanager

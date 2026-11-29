@@ -20,6 +20,8 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +33,70 @@ from .backend import (
     WindowInfo,
     WindowList,
 )
-from .target_clock import CURRENT_TARGET_CLOCK, guarded_target_call
+from .target_clock import (
+    CURRENT_TARGET_CLOCK,
+    FRAME_CLOCK,
+    TargetObservation,
+    guarded_target_call,
+)
 
 logger = logging.getLogger(__name__)
 
 BRIDGE_PS1 = Path(__file__).parent / "bridge.ps1"
+
+# Only the observed desktop reader requests native pixels and window geometry.
+# Nothing from this sink is stored in the input guard or on the backend.
+_FRAME_WINDOWS: ContextVar[list[tuple[WindowInfo, bytes]] | None] = ContextVar(
+    "computer_foreground_frames", default=None
+)
+
+
+@contextmanager
+def capture_foreground_window():
+    frames: list[tuple[WindowInfo, bytes]] = []
+    token = _FRAME_WINDOWS.set(frames)
+    try:
+        yield frames
+    finally:
+        _FRAME_WINDOWS.reset(token)
+
+
+def _stable_frame_window(response, foreground):
+    window = response.get("window_before")
+    after = response.get("window_after")
+    if not isinstance(window, dict) or not isinstance(after, dict):
+        return None
+    if any(
+        window.get(field) != after.get(field) for field in ("handle", "title", "rect")
+    ):
+        return None
+    bounds = window.get("rect")
+    title = window.get("title")
+    if (
+        window.get("handle") != foreground
+        or not isinstance(title, str)
+        or not isinstance(bounds, list)
+        or len(bounds) != 4
+        or any(type(value) is not int for value in bounds)
+    ):
+        return None
+    left, top, right, bottom = bounds
+    if left >= right or top >= bottom:
+        return None
+    focus = window.get("keyboard_focus")
+    if not (
+        isinstance(focus, str)
+        and 0 < len(focus) <= 20
+        and focus.isascii()
+        and focus.isdecimal()
+        and int(focus) > 0
+        and focus == after.get("keyboard_focus")
+    ):
+        focus = None
+    return WindowInfo(
+        foreground, title[:256], rect=(left, top, right, bottom), keyboard_focus=focus
+    )
+
 
 #: Anthropic recommends staying at/below WXGA; larger costs tokens and *loses* accuracy.
 #: (Enforced by the caller via `ComputerTool`/`compute_display`, not by this backend.)
@@ -450,18 +511,37 @@ class WindowsBackend:
         return monitors
 
     def capture(self, region: tuple[int, int, int, int] | None = None) -> bytes:
+        samples = FRAME_CLOCK.get()
+        options = {"observe_input_context": True} if samples is not None else {}
+        frames = _FRAME_WINDOWS.get()
+        if samples is not None and frames is not None:
+            options["observe_foreground"] = True
         if region:
             x1, y1, x2, y2 = region
             res = self.raw(
-                "zoom", coordinate=[x1, y1, max(x1 + 8, x2), max(y1 + 8, y2)]
+                "zoom", coordinate=[x1, y1, max(x1 + 8, x2), max(y1 + 8, y2)], **options
             )
         else:
-            res = self.raw("screenshot")
+            res = self.raw("screenshot", **options)
         if not res.get("ok"):
             raise BackendError(f"capture failed: {res.get('error')}")
         wsl_path = _translate(res["path"], "-u")
         try:
-            return Path(wsl_path).read_bytes()
+            png = Path(wsl_path).read_bytes()
+            if samples is not None:
+                try:
+                    before = TargetObservation.parse(res.get("input_before"))
+                    after = TargetObservation.parse(res.get("input_after"))
+                except ValueError:
+                    pass  # Pixel-only observation when the capture has no native proof.
+                else:
+                    stable = before.same_input_context(after)
+                    samples.append(after if stable else None)
+                    if stable and frames is not None:
+                        window = _stable_frame_window(res, after.foreground)
+                        if window is not None:
+                            frames.append((window, png))
+            return png
         finally:
             Path(wsl_path).unlink(missing_ok=True)
 
@@ -530,7 +610,24 @@ class WindowsBackend:
             raise BackendError(res.get("error", "scroll failed"))
 
     def key(self, combo: str) -> None:
-        res = self.raw("key", text=combo)
+        options = {}
+        if combo == "win":
+            from .observed_control import CURRENT_PROOF, StaleObservation
+
+            proof = CURRENT_PROOF.get()
+            if proof is not None and proof.get("launcher_clock") is not None:
+                binding = proof["saved"]["binding"]
+                proof["owner"].validate_authority(proof, binding)
+                if binding.backend is not self:
+                    raise StaleObservation("Windows target changed before input")
+                options["observed_launcher"] = proof["launcher_clock"].to_dict()
+        res = self.raw("key", text=combo, **options)
+        if (
+            options
+            and res.get("observed_launcher_stale") is True
+            and res.get("ok") is False
+        ):
+            raise StaleObservation("Windows input context changed before input")
         if not res.get("ok"):
             raise BackendError(res.get("error", "key failed"))
 

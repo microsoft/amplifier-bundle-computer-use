@@ -2,7 +2,9 @@
 
 import asyncio
 import io
+import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +12,14 @@ from amplifier_module_tool_computer_use import ComputerTool
 from amplifier_module_tool_computer_use.observed_control import (
     CURRENT_PROOF,
     ObservedControl,
+    StaleObservation,
 )
+from amplifier_module_tool_computer_use.target_clock import (
+    FRAME_CLOCK,
+    TargetObservation,
+    frame_clock,
+)
+from amplifier_module_tool_computer_use.windows import WindowsBackend
 from PIL import Image
 from test_computer_tool_coexistence import _FakeBackend
 
@@ -55,6 +64,333 @@ async def act(tool):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_observation_keeps_disclosure_until_capture_exits(monkeypatch):
+    from amplifier_module_tool_computer_use import _ChannelBandState
+    from test_band_lifetime_alt_a import _FakeOverlay
+
+    tool, _ = setup()
+    overlay = _FakeOverlay()
+    tool._announcement = overlay
+    tool._band_state = _ChannelBandState()
+    entered, finish, lowered = threading.Event(), threading.Event(), threading.Event()
+    hide = overlay.hide
+
+    def lower():
+        hide()
+        lowered.set()
+
+    def read(_binding):
+        entered.set()
+        assert finish.wait(5)
+        raise RuntimeError("capture interrupted")
+
+    monkeypatch.setattr(overlay, "hide", lower)
+    monkeypatch.setattr(tool._observed_control, "observe", read)
+    task = asyncio.create_task(tool.execute({"action": "observe"}))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert overlay.shown and tool._band_state.depth == 1
+    finally:
+        finish.set()
+    assert await asyncio.to_thread(lowered.wait, 3)
+    assert not overlay.shown and tool._band_state.depth == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("platform", "source"),
+    [("linux-x11", "local-x11-ocr"), ("windows-wsl2", "local-windows-wsl2-ocr")],
+)
+async def test_local_observe_and_act_share_the_canonical_display(
+    platform, source, monkeypatch
+):
+    backend = Backend()
+    backend.name = platform
+    tool = ComputerTool(backend, {"max_edge": 400, "gate_writes": True})
+    tool.resolve_display()
+    tool._observed_control = ObservedControl(tool)
+
+    def recognize(command, *, input, **kwargs):
+        assert command[0] == "tesseract"
+        with Image.open(io.BytesIO(input)) as image:
+            assert image.size == (400, 300)
+        return SimpleNamespace(
+            stdout=(
+                b"level\tblock_num\tpar_num\tline_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+                b"5\t1\t1\t1\t10\t15\t40\t20\t99\tExample\n"
+            )
+        )
+
+    monkeypatch.setattr("subprocess.run", recognize)
+    result = await tool.execute({"action": "observe"})
+    assert result.success, result.error
+    observed = result.output
+    assert observed["state"]["source"] == source
+    assert observed["state"]["text"] == "Example"
+    assert observed["state"]["elements"][0]["rect"] == [10, 15, 40, 20]
+    clicks = [c for c in observed["candidates"] if c["operation"] == "CLICK"]
+    assert len(clicks) == 1
+    assert not backend.calls
+
+    approved = []
+
+    async def approve(prepared, binding):
+        approved.append(prepared)
+        return True
+
+    tool._write_approval = approve
+    result = await tool.execute(
+        {
+            "action": "act",
+            "revision": observed["revision"],
+            "candidate": clicks[0]["id"],
+        }
+    )
+    assert result.output["status"] == "completed"
+    assert approved == [{"action": "left_click", "coordinate": [30, 25]}]
+    assert backend.calls == [("click", 60, 50, "left", 1)]
+    (double_click,) = [
+        c for c in observed["candidates"] if c["operation"] == "DOUBLE_CLICK"
+    ]
+    assert double_click["target"] == clicks[0]["target"]
+    result = await tool.execute(
+        {
+            "action": "act",
+            "revision": observed["revision"],
+            "candidate": double_click["id"],
+        }
+    )
+    assert result.output["status"] == "completed"
+    assert approved[-1] == {"action": "double_click", "coordinate": [30, 25]}
+    assert backend.calls[-1] == ("click", 60, 50, "left", 2)
+    launcher = [c for c in observed["candidates"] if c.get("key") == "win"]
+    if platform == "windows-wsl2":
+        assert len(launcher) == 1
+        result = await tool.execute(
+            {
+                "action": "act",
+                "revision": observed["revision"],
+                "candidate": launcher[0]["id"],
+            }
+        )
+        assert result.output["status"] == "completed"
+        assert approved[-1] == {"action": "key", "text": "win"}
+        assert backend.calls[-1] == ("key", "win")
+    else:
+        assert not launcher
+
+
+@pytest.mark.parametrize(
+    ("platform", "remote"),
+    [("windows-wsl2", True), ("linux-x11", True), ("macos", False)],
+)
+def test_unsupported_observation_rejects_before_capture(platform, remote):
+    backend = Backend()
+    backend.name = platform
+    tool = ComputerTool(backend, {})
+    tool.resolve_display()
+    tool._binding = replace(tool._binding, is_remote=remote)
+    backend.capture = lambda *_: pytest.fail(
+        "unsupported observation captured the screen"
+    )
+    with pytest.raises(RuntimeError, match="local"):
+        ObservedControl(tool).capture(tool._binding)
+
+
+def test_binding_change_during_capture_discards_the_pixels(monkeypatch):
+    backend = Backend()
+    tool = ComputerTool(backend, {})
+    tool.resolve_display()
+    capture = backend.capture
+
+    def replacement_during_capture(region=None):
+        tool._binding = replace(tool._binding)
+        return capture(region)
+
+    monkeypatch.setattr(backend, "capture", replacement_during_capture)
+    with pytest.raises(StaleObservation):
+        ObservedControl(tool).capture(tool._binding)
+
+
+class WindowsFrame(Backend):
+    name = "windows-wsl2"
+    clock = TargetObservation("boot-logon", 100, 50, "1234")
+
+    def capture(self, region=None):
+        samples = FRAME_CLOCK.get()
+        if samples is not None and self.clock is not None:
+            samples.append(self.clock)
+        return super().capture(region)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "repaint",
+        "foreground",
+        "input",
+        "logon",
+        "regressed",
+        "unavailable",
+        "revoked",
+        "expired",
+    ],
+)
+async def test_start_key_validates_the_windows_input_context(monkeypatch, change):
+    backend = WindowsFrame()
+    tool, _ = setup(backend=backend)
+    monkeypatch.setattr(
+        "subprocess.run", lambda *args, **kwargs: SimpleNamespace(stdout=b"")
+    )
+    first = (await tool.execute({"action": "observe"})).output
+    args = {"action": "act", "revision": first["revision"], "candidate": "key:win"}
+    second = (await tool.execute({"action": "observe"})).output
+    assert second["revision"] != first["revision"]
+
+    approved = []
+
+    async def approve(prepared, binding):
+        approved.append(prepared)
+        if change == "revoked":
+            backend.clock = replace(backend.clock, foreground="0")
+        return True
+
+    tool._write_approval = approve
+    if change == "repaint":
+        backend.color = "blue"
+        backend.clock = replace(backend.clock, now_ms=103)
+    elif change in ("foreground", "input", "logon", "regressed"):
+        update = {
+            "foreground": {"foreground": "2345"},
+            "input": {"last_input_ms": 70},
+            "logon": {"epoch": "other-logon"},
+            "regressed": {"now_ms": 97},
+        }
+        backend.clock = replace(backend.clock, **update[change])
+    elif change == "unavailable":
+        backend.clock = None
+    elif change == "expired":
+        tool._observed_control.observations[first["revision"]]["observation"][
+            "created_at"
+        ] -= 20
+    result = await tool.execute(args)
+    if change == "repaint":
+        assert result.output["status"] == "completed"
+        assert approved == [{"action": "key", "text": "win"}]
+        assert backend.calls == [("key", "win")]
+    else:
+        assert result.output["status"] == "stale"
+        assert not backend.calls
+        assert bool(approved) == (change == "revoked")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "candidate", ["key:Return", "focused:type", "scroll:down", "key:win"]
+)
+async def test_only_proven_shell_key_survives_a_repaint(monkeypatch, candidate):
+    backend = WindowsFrame()
+    if candidate == "key:win":
+        backend.clock = None
+    tool, _ = setup(backend=backend)
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: SimpleNamespace(stdout=b""))
+    observed = (await tool.execute({"action": "observe"})).output
+    backend.color = "grey"
+    result = await tool.execute(
+        {
+            "action": "act",
+            "candidate": candidate,
+            "revision": observed["revision"],
+            "text": "example",
+        }
+    )
+    assert result.output["status"] == "stale"
+    assert result.output["detail"] == "Screen changed since selection"
+    assert not backend.calls
+
+
+def test_windows_capture_collects_native_samples_only_for_the_requested_frame(
+    monkeypatch, tmp_path
+):
+    backend = WindowsBackend.__new__(WindowsBackend)
+    clock = WindowsFrame.clock
+    path = tmp_path / "capture.png"
+    calls = []
+    response = {
+        "ok": True,
+        "path": str(path),
+        "input_before": clock.to_dict(),
+        "input_after": replace(clock, now_ms=102).to_dict(),
+    }
+
+    def raw(action, **params):
+        calls.append((action, params))
+        path.write_bytes(b"frame")
+        return response
+
+    monkeypatch.setattr(backend, "raw", raw)
+    monkeypatch.setattr(
+        "amplifier_module_tool_computer_use.windows._translate", lambda p, flag: p
+    )
+    with frame_clock() as samples:
+        assert backend.capture((0, 0, 800, 600)) == b"frame"
+        assert samples == [replace(clock, now_ms=102)]
+    assert backend.capture() == b"frame"
+    assert calls == [
+        ("zoom", {"coordinate": [0, 0, 800, 600], "observe_input_context": True}),
+        ("screenshot", {}),
+    ]
+    assert not path.exists()
+
+    response["input_after"] = replace(clock, foreground="932").to_dict()
+    with frame_clock() as changed:
+        backend.capture()
+        assert changed == [None]
+    response.pop("input_before")
+    with frame_clock() as unavailable:
+        backend.capture()
+        assert unavailable == []
+
+
+def test_only_observed_start_sends_the_native_predispatch_condition(monkeypatch):
+    backend = WindowsBackend.__new__(WindowsBackend)
+    calls = []
+
+    def raw(action, **params):
+        calls.append((action, params))
+        return {"ok": True}
+
+    monkeypatch.setattr(backend, "raw", raw)
+    tool, _ = setup()
+    tool._binding = replace(tool._binding, backend=backend)
+    proof = {
+        "owner": tool._observed_control,
+        "saved": {"binding": tool._binding},
+        "active": True,
+        "launcher_clock": WindowsFrame.clock,
+    }
+    token = CURRENT_PROOF.set(proof)
+    try:
+        backend.key("win")
+        backend.key("Return")
+        proof["active"] = False
+        with pytest.raises(StaleObservation):
+            backend.key("win")
+    finally:
+        CURRENT_PROOF.reset(token)
+    backend.key("win")
+    assert calls == [
+        ("key", {"text": "win", "observed_launcher": WindowsFrame.clock.to_dict()}),
+        ("key", {"text": "Return"}),
+        ("key", {"text": "win"}),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_exact_canonical_action_is_approved_before_click():
     tool, backend = setup()
     seen = []
@@ -72,8 +408,11 @@ async def test_exact_canonical_action_is_approved_before_click():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["denied", "read_only", "missing_approval"])
-async def test_existing_gate_prevents_observed_write(mode):
-    tool, backend = setup({"read_only": mode == "read_only"})
+@pytest.mark.parametrize("platform", ["linux-x11", "windows-wsl2"])
+async def test_existing_gate_prevents_observed_write(mode, platform):
+    backend = Backend()
+    backend.name = platform
+    tool, backend = setup({"read_only": mode == "read_only"}, backend=backend)
     if mode != "missing_approval":
 
         async def approve(prepared, binding):
@@ -85,8 +424,11 @@ async def test_existing_gate_prevents_observed_write(mode):
 
 
 @pytest.mark.asyncio
-async def test_screen_change_during_approval_stops_before_input():
-    tool, backend = setup()
+@pytest.mark.parametrize("platform", ["linux-x11", "windows-wsl2"])
+async def test_screen_change_during_approval_stops_before_input(platform):
+    backend = Backend()
+    backend.name = platform
+    tool, backend = setup(backend=backend)
 
     async def approve(prepared, binding):
         backend.color = "black"
@@ -94,7 +436,12 @@ async def test_screen_change_during_approval_stops_before_input():
 
     tool._write_approval = approve
     result = await act(tool)
-    assert result.output["status"] == "stale" and not backend.calls
+    assert result.output == {
+        "status": "stale",
+        "reason": "canonical_computer_StaleObservation",
+        "detail": "Screen changed since selection",
+    }
+    assert not backend.calls
 
 
 @pytest.mark.asyncio
@@ -127,6 +474,36 @@ async def test_presence_wait_precedes_final_observation_check():
     tool._write_approval = approve
     result = await act(tool)
     assert result.output["status"] == "stale" and not backend.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["repaint", "expired", "retargeted", "retargeted_during_wait"]
+)
+async def test_observed_wait_allows_repainting_on_the_bound_desktop(monkeypatch, case):
+    tool, backend = setup({"read_only": True})
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: SimpleNamespace(stdout=b""))
+    observation = (await tool.execute({"action": "observe"})).output
+    saved = tool._observed_control.observations[observation["revision"]]
+    backend.color = "black"
+    if case == "expired":
+        saved["observation"]["created_at"] -= 20
+    elif case == "retargeted":
+        saved["binding"] = object()
+    elif case == "retargeted_during_wait":
+        run = tool._run
+
+        def switch_target(action, *args, **kwargs):
+            if action == "wait":
+                tool._binding = replace(tool._binding)
+            return run(action, *args, **kwargs)
+
+        monkeypatch.setattr(tool, "_run", switch_target)
+    result = await tool.execute(
+        {"action": "act", "revision": observation["revision"], "candidate": "wait"}
+    )
+    assert result.output["status"] == ("completed" if case == "repaint" else "stale")
+    assert not backend.calls
 
 
 @pytest.mark.asyncio
