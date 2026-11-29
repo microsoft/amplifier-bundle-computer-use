@@ -82,6 +82,32 @@ def test_window_metadata_must_agree_across_the_same_capture(
     assert not path.exists()
 
 
+@pytest.mark.parametrize(
+    "before,after,expected",
+    [
+        ("9821", "9821", "9821"),
+        ("9821", "9822", None),
+        ("9821", None, None),
+        (None, None, None),
+        ("0", "0", None),
+        (True, True, None),
+        ("bad", "bad", None),
+    ],
+)
+def test_unverified_keyboard_focus_does_not_hide_a_verified_window(
+    before, after, expected
+):
+    from amplifier_module_tool_computer_use.windows import _stable_frame_window
+
+    window = {"handle": "1234", "title": "Inventory", "rect": [100, 80, 400, 320]}
+    response = {
+        "window_before": {**window, "keyboard_focus": before},
+        "window_after": {**window, "keyboard_focus": after},
+    }
+    result = _stable_frame_window(response, "1234")
+    assert result.handle == "1234" and result.keyboard_focus == expected
+
+
 def test_off_monitor_pixels_and_native_geometry_mismatch_are_excluded():
     data = png(Image.new("RGB", (640, 480)))
     display = Display(640, 480, 320, 240, -640, -100)
@@ -324,6 +350,8 @@ def run_coroutine():
         ("native_pixel", "stale"),
         ("occlusion", "stale"),
         ("window", "stale"),
+        ("window_title", "stale"),
+        ("window_bounds", "stale"),
         ("input", "stale"),
         ("missing", "stale"),
         ("denied", "denied"),
@@ -388,6 +416,10 @@ def test_new_clicks_revalidate_native_pixels_and_window_after_approval(
             backend.native.putpixel((101, 82), (254, 255, 255))
         if change == "window":
             backend.window = replace(backend.window, handle="4321")
+        if change == "window_title":
+            backend.window = replace(backend.window, title="New document")
+        if change == "window_bounds":
+            backend.window = replace(backend.window, rect=(100, 80, 402, 320))
         if change == "input":
             backend.clock = replace(backend.clock, last_input_ms=99)
         if change == "missing":
@@ -405,6 +437,89 @@ def test_new_clicks_revalidate_native_pixels_and_window_after_approval(
         )
     )
     assert result.output["status"] == expected
+    details = {
+        "native_pixel": "window pixels changed",
+        "occlusion": "window pixels changed",
+        "window": "window handle changed",
+        "window_title": "window title changed",
+        "window_bounds": "window rect changed",
+        "input": "input context changed",
+        "missing": "capture unavailable",
+    }
+    if change in details:
+        assert details[change] in result.output["detail"]
     x, y, w, h = rect
     click = ("click", round(x + w / 2), round(y + h / 2), "left", count)
     assert backend.calls == ([click] if expected == "completed" else [])
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("background", "completed"),
+        ("child_focus", "stale"),
+        ("lost_focus", "stale"),
+        ("window", "stale"),
+        ("content", "stale"),
+        ("other_input", "stale"),
+        ("no_focus_background", "stale"),
+        ("no_focus_unchanged", "completed"),
+        ("partly_off_monitor", "stale"),
+    ],
+)
+def test_typing_requires_the_observed_keyboard_destination(
+    monkeypatch, run_coroutine, change, expected
+):
+    window = SimpleNamespace(
+        handle="1234",
+        title="Inventory",
+        rect=(-50, 80, 400, 320)
+        if change == "partly_off_monitor"
+        else (100, 80, 400, 320),
+        keyboard_focus=None if change.startswith("no_focus") else "9821",
+    )
+
+    class Desktop(WindowsFrame):
+        native = Image.new("RGB", (800, 600), "white")
+
+        def capture(self, region=None):
+            super().capture(region)
+            data = png(self.native)
+            frames = _FRAME_WINDOWS.get()
+            if frames is not None:
+                frames.append((window, data))
+            return data
+
+    backend = Desktop()
+    tool, _ = setup(backend=backend)
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: SimpleNamespace(stdout=b""))
+    observed = run_coroutine(tool.execute({"action": "observe"})).output
+
+    async def approve(_action, _binding):
+        if change in ("background", "no_focus_background", "partly_off_monitor"):
+            backend.native.putpixel((780, 570), (0, 0, 0))
+        elif change == "child_focus":
+            window.keyboard_focus = "9822"
+        elif change == "lost_focus":
+            window.keyboard_focus = None
+        elif change == "window":
+            window.handle = "5000"
+        elif change == "content":
+            backend.native.putpixel((132, 90), (0, 0, 0))
+        elif change == "other_input":
+            backend.clock = replace(backend.clock, last_input_ms=99)
+        return True
+
+    tool._write_approval = approve
+    result = run_coroutine(
+        tool.execute(
+            {
+                "action": "act",
+                "revision": observed["revision"],
+                "candidate": "focused:type",
+                "text": "a",
+            }
+        )
+    )
+    assert result.output["status"] == expected
+    assert bool(backend.calls) == (expected == "completed")

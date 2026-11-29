@@ -63,7 +63,12 @@ def capture_foreground_window():
 
 def _stable_frame_window(response, foreground):
     window = response.get("window_before")
-    if not isinstance(window, dict) or window != response.get("window_after"):
+    after = response.get("window_after")
+    if not isinstance(window, dict) or not isinstance(after, dict):
+        return None
+    if any(
+        window.get(field) != after.get(field) for field in ("handle", "title", "rect")
+    ):
         return None
     bounds = window.get("rect")
     title = window.get("title")
@@ -78,7 +83,19 @@ def _stable_frame_window(response, foreground):
     left, top, right, bottom = bounds
     if left >= right or top >= bottom:
         return None
-    return WindowInfo(foreground, title[:256], rect=(left, top, right, bottom))
+    focus = window.get("keyboard_focus")
+    if not (
+        isinstance(focus, str)
+        and 0 < len(focus) <= 20
+        and focus.isascii()
+        and focus.isdecimal()
+        and int(focus) > 0
+        and focus == after.get("keyboard_focus")
+    ):
+        focus = None
+    return WindowInfo(
+        foreground, title[:256], rect=(left, top, right, bottom), keyboard_focus=focus
+    )
 
 
 #: Anthropic recommends staying at/below WXGA; larger costs tokens and *loses* accuracy.

@@ -35,6 +35,16 @@ monitor. This allows the taskbar or another background window to repaint.
 Desktop-wide OCR targets still require the original desktop image. If coordinate
 rounding lands a foreground click outside its native window, both images must match.
 
+Before typing, Windows can also identify the child window receiving keyboard
+input. The reader samples that handle on both sides of the same capture, checks
+that it belongs to the active foreground window, and verifies it again before
+the first character. An unchanged, fully visible window can accept typing while
+the taskbar repaints. A partially visible recipient also requires the original
+desktop image. If the initial capture lacks keyboard-focus evidence, typing uses
+its existing desktop-image check. A change to previously verified focus stops
+typing even when the pixels are identical.
+[Windows GUI thread information](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo)
+
 Act resolves an owned observation/candidate into the canonical computer action.
 Existing exact-action approval, read-only policy, announcement, presence/halt,
 target binding and coordinate conversion remain authoritative. After approval and

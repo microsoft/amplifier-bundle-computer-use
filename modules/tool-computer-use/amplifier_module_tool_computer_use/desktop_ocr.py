@@ -28,6 +28,7 @@ class WindowView:
     rect: tuple[int, int, int, int]  # model-space edges, right and bottom exclusive
     image: Image.Image
     identity: WindowIdentity
+    keyboard_focus: str | None = None
 
 
 def window_view(frames, display):
@@ -58,7 +59,7 @@ def window_view(frames, display):
         window.rect,
         hashlib.sha256(image.tobytes()).digest(),
     )
-    return WindowView(window.title, rect, image, identity)
+    return WindowView(window.title, rect, image, identity, window.keyboard_focus)
 
 
 def _words(pixels, mode):

@@ -31,6 +31,8 @@ public static class CU {
     [DllImport("user32.dll")] public static extern short VkKeyScan(char ch);
     [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -222,6 +224,23 @@ public static class CU {
     public delegate bool EnumProc(IntPtr h, IntPtr p);
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {
+        public uint cbSize, flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public RECT rcCaret;
+    }
+    public static string KeyboardFocusIn(IntPtr foreground) {
+        var info = new GUITHREADINFO();
+        info.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+        // Thread zero samples the current foreground GUI thread. Menus, modal
+        // move/size loops and captured input have a different recipient.
+        if (!GetGUIThreadInfo(0, ref info) || info.hwndActive != foreground ||
+            (info.flags & 0x1e) != 0 || info.hwndMenuOwner != IntPtr.Zero ||
+            info.hwndMoveSize != IntPtr.Zero || info.hwndCapture != IntPtr.Zero ||
+            info.hwndFocus == IntPtr.Zero || !IsWindowVisible(info.hwndFocus) ||
+            GetAncestor(info.hwndFocus, 2 /* GA_ROOT */) != foreground) return null;
+        return info.hwndFocus.ToString();
+    }
     [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
     [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT {
         public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
@@ -385,9 +404,10 @@ function Get-FrameWindow($sample) {
   if (-not [CU]::GetWindowRect($handle, [ref]$bounds)) { return }
   $title = New-Object System.Text.StringBuilder 257
   [void][CU]::GetWindowText($handle, $title, $title.Capacity)
+  $focus = [CU]::KeyboardFocusIn($handle)
   if ([CU]::GetForegroundWindow() -ne $handle) { return }
   return @{ handle = $sample.foreground; title = $title.ToString()
-            rect = @($bounds.L, $bounds.T, $bounds.R, $bounds.B) }
+            rect = @($bounds.L, $bounds.T, $bounds.R, $bounds.B); keyboard_focus = $focus }
 }
 
 function Save-Screenshot([int]$x, [int]$y, [int]$w, [int]$h) {

@@ -219,6 +219,7 @@ class ObservedControl:
             "digest": digest,
             "launcher_clock": samples[0] if len(samples) == 1 else None,
             "window_identity": view.identity if view else None,
+            "keyboard_focus": view.keyboard_focus if view else None,
         }
         while len(self.observations) > 16:
             self.observations.pop(next(iter(self.observations)))
@@ -245,7 +246,8 @@ class ObservedControl:
             return
         clock = proof.get("launcher_clock")
         point = proof.get("foreground_point")
-        if point is not None:
+        focus = proof.get("keyboard_focus")
+        if point is not None or focus is not None:
             with frame_clock() as samples, capture_foreground_window() as frames:
                 _, digest, _, _ = self.capture(binding)
             view = window_view(frames, binding.display)
@@ -257,20 +259,34 @@ class ObservedControl:
                 or not original_clock.same_input_context(samples[0])
             ):
                 raise StaleObservation("Windows input context changed since selection")
-            if view is None or view.identity != saved["window_identity"]:
-                raise StaleObservation(
-                    "Observed foreground window changed since selection"
-                )
-            # The exact composited window already covers this click, including
-            # any occlusion. Pixels elsewhere on the desktop can repaint.
-            # At a rounded model-space edge the actual native point may fall
-            # outside that crop. Retain the full-desktop check in that case.
+            if view is None:
+                raise StaleObservation("Foreground capture unavailable since selection")
+            for field in view.identity._fields:
+                if getattr(view.identity, field) != getattr(
+                    saved["window_identity"], field
+                ):
+                    raise StaleObservation(
+                        f"Observed foreground window {field} changed since selection"
+                    )
+            # The unchanged composite includes anything covering the window.
+            # Use the desktop as well if the recipient can lie outside the crop.
             left, top, right, bottom = view.identity.rect
-            x, y = point
-            if (
-                not (left <= x < right and top <= y < bottom)
-                and digest != saved["digest"]
-            ):
+            if point is not None:
+                x, y = point
+                covered = left <= x < right and top <= y < bottom
+            else:
+                if view.keyboard_focus != focus:
+                    raise StaleObservation(
+                        "Windows keyboard focus changed since selection"
+                    )
+                display = binding.display
+                covered = (
+                    display.origin_x <= left
+                    and right <= display.origin_x + display.screen_width
+                    and display.origin_y <= top
+                    and bottom <= display.origin_y + display.screen_height
+                )
+            if not covered and digest != saved["digest"]:
                 raise StaleObservation("Screen changed since selection")
         elif clock is None:
             if self.capture(binding)[1] != saved["digest"]:
@@ -351,6 +367,10 @@ class ObservedControl:
                 proof = {"owner": self, "saved": saved, "active": True}
                 if operation == "WAIT":
                     proof["wait_only"] = True
+                elif (
+                    operation == "TYPE_TEXT" and saved.get("keyboard_focus") is not None
+                ):
+                    proof["keyboard_focus"] = saved["keyboard_focus"]
                 elif (
                     operation in REGION_CLICK_ACTIONS
                     and target.get("source") == "foreground-ocr"

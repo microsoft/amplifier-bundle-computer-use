@@ -147,6 +147,8 @@ class WindowInfo:
     rect: tuple[int, int, int, int] | None = None
     # OS-reported owning application, when the backend can identify it.
     app_name: str | None = None
+    # Native keyboard recipient, when verified on both sides of a screen capture.
+    keyboard_focus: str | None = None
 
 
 @dataclass(frozen=True)
