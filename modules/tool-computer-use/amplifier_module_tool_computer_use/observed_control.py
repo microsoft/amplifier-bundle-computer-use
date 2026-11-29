@@ -90,6 +90,16 @@ class ObservedControl:
         self.observations = {}
         self.lock = asyncio.Lock()
 
+    def _read_with_disclosure(self, read, *args):
+        # The canonical executor raises the operator's band before final
+        # validation. Observe and preflight under the same composited pixels.
+        # The synchronous worker owns this lease through capture or cancellation.
+        token = self.computer._band_enter()
+        try:
+            return read(*args)
+        finally:
+            self.computer._band_exit(token)
+
     def capture(self, binding):
         if binding.is_remote or binding.backend.name not in LOCAL_OCR_SOURCES:
             raise RuntimeError(
@@ -312,7 +322,9 @@ class ObservedControl:
                     if self.computer._episode_enabled:
                         await asyncio.to_thread(self.computer.begin_episode)
                     binding = self.computer._binding
-                    observed = await asyncio.to_thread(self.observe, binding)
+                    observed = await asyncio.to_thread(
+                        self._read_with_disclosure, self.observe, binding
+                    )
                     return ToolResult(success=True, output=observed)
                 if set(arguments) - {"action", "revision", "candidate", "text"}:
                     raise ValueError(
@@ -383,7 +395,9 @@ class ObservedControl:
                     and candidate["id"] == "key:win"
                 ):
                     proof["launcher_clock"] = saved.get("launcher_clock")
-                await asyncio.to_thread(self.validate, proof, binding)
+                await asyncio.to_thread(
+                    self._read_with_disclosure, self.validate, proof, binding
+                )
                 token = CURRENT_PROOF.set(proof)
                 try:
                     # Canonical validation, exact-action approval, announcement,

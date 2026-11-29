@@ -523,3 +523,73 @@ def test_typing_requires_the_observed_keyboard_destination(
     )
     assert result.output["status"] == expected
     assert bool(backend.calls) == (expected == "completed")
+
+
+@pytest.mark.parametrize("operation", ["CLICK", "TYPE_TEXT"])
+@pytest.mark.parametrize("target_changed", [False, True])
+def test_observed_pixels_include_the_canonical_disclosure_band(
+    monkeypatch, run_coroutine, operation, target_changed
+):
+    from amplifier_module_tool_computer_use import _ChannelBandState
+    from test_band_lifetime_alt_a import _FakeOverlay
+
+    overlay = _FakeOverlay()
+    shown_at_capture = []
+    window = WindowInfo(
+        "1234", "Inventory", rect=(60, 0, 380, 320), keyboard_focus="5678"
+    )
+
+    class Desktop(WindowsFrame):
+        changed = False
+
+        def capture(self, region=None):
+            super().capture(region)
+            pixels = Image.new("RGB", (800, 600), "white")
+            if overlay.shown:
+                ImageDraw.Draw(pixels).rectangle((0, 0, 799, 15), fill="gold")
+            if self.changed:
+                pixels.putpixel((160, 100), (0, 0, 0))
+            frame = png(pixels)
+            frames = _FRAME_WINDOWS.get()
+            if frames is not None:
+                shown_at_capture.append(overlay.shown)
+                frames.append((window, frame))
+            return frame
+
+    backend = Desktop()
+    tool, _ = setup(backend=backend)
+    tool._announcement = overlay
+    tool._band_state = _ChannelBandState()
+    monkeypatch.setattr(
+        "amplifier_module_tool_computer_use.observed_control.read_regions",
+        lambda *a: [],
+    )
+    monkeypatch.setattr(
+        "amplifier_module_tool_computer_use.observed_control.foreground_regions",
+        lambda view: [
+            {"name": "Review", "rect": [150, 95, 20, 10], "source": "foreground-ocr"}
+        ],
+    )
+    observed = run_coroutine(tool.execute({"action": "observe"})).output
+    selection = next(c for c in observed["candidates"] if c["operation"] == operation)
+    assert not overlay.shown
+
+    async def approve(_action, _binding):
+        backend.changed = target_changed
+        return True
+
+    tool._write_approval = approve
+    result = run_coroutine(
+        tool.execute(
+            {
+                "action": "act",
+                "revision": observed["revision"],
+                "candidate": selection["id"],
+                **({"text": "a"} if operation == "TYPE_TEXT" else {}),
+            }
+        )
+    )
+    assert result.output["status"] == ("stale" if target_changed else "completed")
+    assert shown_at_capture and all(shown_at_capture)
+    assert not overlay.shown and tool._band_state.depth == 0
+    assert bool(backend.calls) == (not target_changed)

@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -60,6 +61,42 @@ async def act(tool):
     return await tool.execute(
         {"action": "act", "revision": "proof", "candidate": "click"}
     )
+
+
+@pytest.mark.asyncio
+async def test_cancelled_observation_keeps_disclosure_until_capture_exits(monkeypatch):
+    from amplifier_module_tool_computer_use import _ChannelBandState
+    from test_band_lifetime_alt_a import _FakeOverlay
+
+    tool, _ = setup()
+    overlay = _FakeOverlay()
+    tool._announcement = overlay
+    tool._band_state = _ChannelBandState()
+    entered, finish, lowered = threading.Event(), threading.Event(), threading.Event()
+    hide = overlay.hide
+
+    def lower():
+        hide()
+        lowered.set()
+
+    def read(_binding):
+        entered.set()
+        assert finish.wait(5)
+        raise RuntimeError("capture interrupted")
+
+    monkeypatch.setattr(overlay, "hide", lower)
+    monkeypatch.setattr(tool._observed_control, "observe", read)
+    task = asyncio.create_task(tool.execute({"action": "observe"}))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert overlay.shown and tool._band_state.depth == 1
+    finally:
+        finish.set()
+    assert await asyncio.to_thread(lowered.wait, 3)
+    assert not overlay.shown and tool._band_state.depth == 0
 
 
 @pytest.mark.asyncio
