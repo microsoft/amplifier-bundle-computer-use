@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-codex-edge = ["mcp>=1.26,<2"]
+codex-edge = ["mcp>=1.26,<3"]
 
 [project.entry-points."amplifier.modules"]
 tool-computer-use = "amplifier_module_tool_computer_use:mount"
